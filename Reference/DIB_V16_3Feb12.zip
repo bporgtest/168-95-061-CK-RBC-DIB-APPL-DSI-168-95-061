@@ -1,0 +1,3158 @@
+/*  
+|========================================================================
+|
+|  TM.C -  Accuray Table Module
+|
+|  This is the "main" program for the TM board:
+|    168-91-032
+|
+|  This board provides the top level motion coordination for the
+|  Accuray AutoCouch table control electronics.  This unit communicates
+|  with a handheld pendant, a master host computer and the motor
+|  control modules to coordinate all couch motions.
+|
+|  This board is used on the Accuray AutoCouch product.
+|
+|  Created:  11/24/03   S. Taylor
+|  Updated:  12/31/08   S. Taylor
+|
+|  Tools:
+|     Keil C-compiler, Cygnal IDE
+|
+|
+|  ** Routines Included in this module **
+|   MAIN()  -  main processing loop
+|   INIT() - system initialization
+|   TIMER0_ISR()  -  Timer 0 interrupt service routine
+|   SHOW_VERS()  - print program version string on debug port
+|   SHOW_SERNO()  -  show unit serial number
+|   DELAY() -  delay 10msec x N
+|   DRV_EN_SET()  -  turn DRIVE ENABLE on/off
+|   MTR_PWR()  -  turn motor PSU on/off
+|   BRAKE_PWR()  -  turn brake PSU on/off
+|   ANALOG_INIT()  -  initialize Analog sub-systems
+|   ADC0_CONVERT()  -  initiate an ADC conversion and return result
+|   ADC2_CONVERT()  -  initiate an 8-bit ADC conversion and return result
+|   V24_CNV - convert 8-bit ADC value to 24V scaled value
+|   SET_ERROR() -  set system error code
+|   UPDATE_ERROR() -  update system error handling
+|   IN_MOTION()  -  return which axes are in motion
+|   min(int a, int b)
+|   max(int a, int b)
+|   chk_sensor_status()
+|   DO_CAL_OPER()  -  handle user cal operations
+|   CAL_SET_LIM()  -  save current position as Low/High Limit
+|=========================================================================
+*/
+
+#include <stdio.h>       // printf...
+#include <ctype.h>       // toupper...
+#include "regf040.h"     // SFR declarations
+#include "tm_uart.h"     // UART.C routines
+#include "tm_can.h"      // CAN.C routines
+#include "tm_cfg.h"      // CFG routines
+
+#define TM_C           // We are inside MCPU.C
+#include "tm.h"          // global defines
+
+
+//  *** Global Values ***
+bit  task_flg;     /* set every 10msec */
+bit  old_mtrpsu_state;
+
+WORD xdata old_mtr_status;
+BYTE xdata minute_timer;
+BYTE xdata idle_timer;
+WORD xdata pwr_timer;   /* inc every 50msec */
+BYTE xdata adc0_fault;
+BYTE xdata adc2_fault;
+extern bit can_hc_active_flag;  /* 1= HC in control */
+extern bit can_ac_active_flag;  /* 1= AC in control */
+extern bit can_hc1_ok;    /* 1 = HC1 currently detected */
+extern bit can_ac1_ok;    /* 1 = AC1 currently detected */
+
+
+
+// *** Local Prototypes ***
+void init(void);
+void show_vers(void);
+void delay(int dly);
+WORD v24_cnv(BYTE adc);
+void chk_sensor_status(void);
+void wait_cp0(void);
+void nv_restore(void);
+void nv_save(void);
+
+/*
+|-------------------------------------------
+|     MAIN  -  main processing loop
+|-------------------------------------------
+*/
+void main (void) {
+//     BYTE i;
+//    WORD w_temp;
+    static xdata BYTE task_num = 0;
+    static xdata BYTE sec_scaler = 0;
+    static xdata BYTE old_rotsw = 0;
+
+    // System Initialization
+    init();
+
+    // Leave all LED's on for 200msec (CAN LED handled in CAN init)
+    BLINK_LED = 0;  /* on */
+    delay(20);
+    BLINK_LED = 1;  /* off */
+
+    show_serno();
+    SFRPAGE = LEGACY_PAGE;  /* Default SFR page (0) */
+
+    while(1){
+
+        if(rotsw != 8)     /* ROTSW=8 = skip CAN */
+            can_update();   /* update CAN task */
+        mtr_update();
+
+        if(task_flg){   /* every 10msec */
+            BLIP_TP14 = 1;
+            task_flg = 0;
+
+            // Execute next task every 50msec.
+            // space out the tasks to minimize loading
+            task_num++;
+            switch(task_num){
+                case 1:
+
+                    /* update motor task */
+                    mtr_do_state(X_AX);
+
+                    /* Update Sensor Status */
+                    chk_sensor_status();
+                    break;
+
+                case 2:
+                    /* update motor task */
+                    mtr_do_state(Y_AX);
+
+                    // read and convert ADC values
+                    adc_update();
+                    break;
+
+                case 3:
+                    /* update motor task */
+                    mtr_do_state(Z_AX);
+
+                    update_error();
+                    if(mtrpsu_state != old_mtrpsu_state){
+                        printf("\nMTR_PWR: %bd", (BYTE)mtrpsu_state);
+                        old_mtrpsu_state = mtrpsu_state;
+                    }
+                    break;
+
+                case 4:
+                    /* update motor task */
+                    mtr_do_state(P_AX);
+
+                    do_cal_oper();    /* handle cal operations */
+
+                    do_debug_menu();     /* Debug Menu */
+                    break;
+
+                case 5:
+                    /* update motor task */
+                    mtr_do_state(R_AX);
+
+                    /* run cycle test (if needed) */
+                    do_cyc_test();
+
+                    sec_scaler++;
+                    if(sec_scaler >= 5){  /* every 250msec */
+                        sec_scaler = 0;
+                        BLINK_LED = !BLINK_LED;   // toggle LED on/off
+                        if(rotsw != old_rotsw){
+                            printf("\nRotSw: %bd", rotsw);
+                            old_rotsw = rotsw;
+
+                            /* RotSw Usage:
+                             |   0 = normal
+                             |   1 = Bypass Travel Limits
+                             |   2 = Home Sensor Test Mode
+                             |   3..7 = reserved
+                             |   8 = No CAN comm
+                             |   9 = Wake Up in BOOT Rom
+                             |  10..15 = reserved
+                             */
+
+                            /* pos 1 = bypass Travel Limits */
+                            if(rotsw == 1)
+                                set_lmt_bypass(1);
+                            else if(bypass_tvl_lmts)
+                                set_lmt_bypass(0);
+
+                            /* pos 2 = Home Sensor Test Mode */
+                            if(rotsw == 2)
+                                set_home_test(1);
+                            else if(home_test_mode)
+                                set_home_test(0);
+
+                        }
+
+#if 0
+                        /* 1.0 Minute Tasks */
+                        minute_timer--;
+                        if(minute_timer ==0){
+                            minute_timer = 240;
+
+                            /* if system has been idle for many minutes - set IDLE flag */
+                            if(idle_timer != 0){
+                                idle_timer--;
+                                if(idle_timer == 0){
+                                    sys_alarm |= SAL_IDLE;
+                                }
+                            }
+                        }
+#endif
+
+                    }   /* end 250msec tasks */
+                    task_num = 0;  /* repeat sequence */
+                    break;
+
+                case 6:  /* dummy case */
+                    mtr_do_state(R_AX);
+                    chk_sensor_status();
+                    adc_update();
+                    update_error();
+                    do_cyc_test();
+                    break;
+
+            } /* end switch(task) */
+            BLIP_TP14 = 0;
+        } /* end if(task) */
+
+        /* Execute Software Reset if commanded */
+        /* (first wait for CAN TX to complete) */
+        if(sw_rst_flg && !can_tx_busy){
+             do_sw_reset(1);  /* Reset Whole System */
+        }
+    }
+}
+
+
+/*
+|------------------------------------------------------------
+|   INIT() - system initialization
+|
+|   This routine is called once immediately after wakeup to
+|   initialize the processor and all required routines.
+|
+|------------------------------------------------------------
+*/
+void init(void){
+    int n;
+
+    // disable watchdog timer
+    WDTCN = 0xDE;
+    WDTCN = 0xAD;
+
+    // Disable all interrupts
+    IE = 0x00;          /* EA = 0 */
+    EIE1 = 0x00;
+    EIE2 = 0x00;
+    IP = 0x00;           /* all low priority */
+    EIP1 = 0x00;
+    EIP2 = 0x00;
+
+    SFRPAGE = 0;
+    RSTSRC = 0x02;      // enable VDDMON reset
+
+    SFRPAGE = CONFIG_PAGE;        //Port SFR's on Configuration page (0F)
+
+    //  Configure I/O pins
+    P0 = 0xFF;        // all outputs high (or input)
+    P0MDOUT = 0x79;   // 1:push-pull outputs: P0.0(TX0), P0.3(SCL), P0.4(TP14),
+                      //                    P0.5(TP15), P0.6(TP16)
+                      // 0:open-drain/inputs: P0.1(RX1), P0.2(SDA), P0.7(ME2/)
+
+    P1 = 0xFF;        // outputs high (or don't care)
+    P1MDIN = 0x2F;    // 1:Digital I/O P1.5(TP21), P1.3(CAN_TERM), P1.2(DRV_EN), P1.1(AC_ON), P1.0(AC_STRT)
+                      // 0:Analog Input: P1.7 (24VM_MON), P1.6(24V_MON), P1.4(CN_MON)
+    P1MDOUT = 0x2F;   // 1:push-pull outputs: P1.5, P1.3, P1.2, P1.1, P1.0
+                      // 0:open-drain/inputs: P1.7, P1.6, P1.4
+
+    P2 = 0xFF;        // all inputs
+    P2MDIN = 0x3F;    // 0:Analog mode: P2.7 (CP0-), P2.6 (CP0+)
+                      // 1:Digital I/O: P2.5, P2.4, P2.3, P2.2, P2.1, P2.0
+    P2MDOUT = 0x00;   // 1:push-pull outputs: none
+                      // 0:open-drain/inputs: all
+
+    P3 = 0xFF;        // outputs high (or inputs)
+    P3MDIN = 0xFF;    // 0:Analog mode: none
+                      // 1:Digitial I/O:  all
+    P3MDOUT = 0x0E;   // 0:open-drain/inputs:
+                      // 1:push-pull output: P3.3, P3.2, P3.1
+
+    //   Setup I/O pins and crossbar assignments
+    XBR0 = 0x05;      // enable: UART0EN + SMB0EN (I2C)
+    XBR1 = 0x00;      // enable: none
+    XBR3 = 0x80;      // enable: CTXOUT = push/pull
+    // Enable Crossbar
+    XBR2 = 0x40;      // enable: WeakPullup(0), XBARE
+
+    //  Setup External data bus
+    SFRPAGE = 0;      // External Memory Interface page (0)
+    EMI0CF = 0x00;         // disabled;
+
+    //  Motor Supply OFF
+    mtrpsu_timer = 0;
+    mtrpsu_state = 0;
+    mtrpsu_cmd = 0;
+    old_mtrpsu_state = 0;
+    AC_STRT_N = 1;   /* OFF */
+    AC_ON_N = 1;     /* OFF */
+
+    BLIP_TP21 = 0;
+    BLIP_TP16 = 0;
+
+    //  Configure and switch to Crystal Oscillator
+    SFRPAGE = CONFIG_PAGE;          // switch to config page to config oscillator
+    OSCXCN = 0x67;                  // start external oscillator; 24.0 MHz Crystal
+    for (n=0; n<255; n++);          // delay about 1ms
+    while ((OSCXCN & 0x80) == 0);   // wait for OSC to stabilize
+    CLKSEL |= 0x01;                 // switch to external oscillator
+
+    /* Setup Time Based Interrupt
+     |    10msec
+     |    Timer 0 in 16-bit mode 1
+     |    clk=sysclk/4
+     |    reload = 65536-[(24000000/4)*10e-3] = 65536-60000=5536
+     */
+    SFRPAGE = TIMER01_PAGE;   /* 0 */
+    CKCON = 0x11; // Timer1.clk=sysclk, timer0.clk=sysclk/4
+    TMOD = 0x21;  // Timer1=8-bit autoreload (mode2)
+                  // Timer0=16-bit timer (mode1)
+    TL0 = TH0 = 0xFF;  // immediate reload
+    TR0 = 1;      // start timer 0
+    ET0 = 1;      // Enable Timer 0 Interrupt
+
+    init_uart();     /* setup UART for 19200 baud debug terminal */
+    EA = 1;          /* from now on, interrupts enabled */
+    show_vers();
+
+//    set_pwr_state(PWR_INIT);
+    i2c_init();      /* I2C routines */
+    cfg_init();      /* load config[] values */
+    can_init();      /* init can task */
+    analog_init();   /* init Analog systems */
+    mtr_init();      /* init Mtr control task */
+
+    SFRPAGE = LEGACY_PAGE;  /* Default SFR page (0) */
+
+}
+
+
+/*
+|-------------------------------------------------------------------------
+|  TIMER0_ISR()  -  Timer 0 interrupt service routine
+|
+|  This routine is called every 10msec as a result of Timer0 overflow.
+|
+|
+|-------------------------------------------------------------------------
+*/
+void Timer0_ISR (void) interrupt 1
+{
+//    BYTE btemp1, btemp2;
+    static BYTE xdata mtrpsu_timer;
+    BYTE  btemp;
+
+    static xdata BYTE new_rotsw;
+    static xdata BYTE db_cnt;
+
+    BLIP_TP15 = 1;   /* blip */
+
+    TR0 = 0;    /* stop timer 0 */
+    TH0 = HIGHBYTE(5536);  /* 10msec */
+    TL0 = LOWBYTE(5536);
+    TR0 = 1;   /* start timer 0 */
+
+    timer++;   /* global tick timer */
+    task_flg = 1;  /* time to execute next "task" in main loop */
+
+    // Handle MTR_PSU ON/OFF control:
+    // note: This logic is handled here to ensure consistent reliable time delays
+    // during turn on.
+    // Turn on Softstart relay first, then Main relay after short delay.
+    // This allows time for the capacitors to charge, and avoid
+    // excessive inrush current which would otherwise damage the relay
+    // and fuses.
+    //
+    // Pass bit variables:
+    //    mtrpsu_cmd:    0 = turn OFF, 1=turn ON Mtr supply
+    // Return status:
+    //    mtrpsu_state:  0 = OFF, 1=Mtr supply is ON
+    //
+    if(mtrpsu_state){  /* currently ON */
+        if(mtrpsu_cmd == 0){  /* request to turn OFF? */
+            /* no delay required on turn off */
+            AC_STRT_N = 1;   /* OFF */
+            AC_ON_N = 1;     /* OFF */
+            mtrpsu_state = 0;
+        }
+        /* else leave both ON */
+    }
+    else{ /* currently OFF */
+        if(mtrpsu_timer != 0){  /* currently in process of TURN ON */
+            // after short delay, turn on BOTH relays
+            // Note: once we start sequence ignore cmd until finished
+            mtrpsu_timer--;
+            if(mtrpsu_timer == 0){
+                AC_STRT_N = 0;   /* ON */
+                AC_ON_N = 0;     /* ON */
+                mtrpsu_state = 1;
+            }
+        }
+        else if(mtrpsu_cmd){  /* request to turn ON? */
+            // Start by turning on Softstart relay for short time...
+            AC_STRT_N = 0;   /* ON */
+            mtrpsu_timer = (BYTE)config[CFG_MTRPSU_SSDLY];
+        }
+        /* else stay OFF */
+    }
+
+
+    /* read and debounce rotary switch */
+    btemp = (~P3 >> 4) & 0x0F;
+    if(btemp != new_rotsw){  /* any change since last time? */
+        new_rotsw = btemp;
+        db_cnt = 5;
+    }
+    else{  /* no change this time */
+        if(db_cnt)
+            db_cnt--;
+        else{
+            /* if no change for 50msec, then use new values */
+            rotsw = new_rotsw;
+        }
+    }
+
+
+    // handle CAN timer task
+    can_tmr_task();
+
+    BLIP_TP15 = 0;   /* blip */
+
+}
+
+
+/*
+|-------------------------------------------------------------------------
+|   SHOW_VERS()  - print program version string on debug port
+|--------------------------------------------------------------------------
+*/
+void show_vers(void)
+{
+    /* Show version string in format of
+     |   "Version Name, 1.23 3/15/02 - Mar 15 08:19:50 2002"
+     |   where Version Name and version #'s are defined
+     |   in project.h file.
+     */
+    printf("\n\n%s, %bd.%02bd - %bd/%02bd/%02bd",
+        Version_Name,
+        Version_Major,
+        Version_Minor,
+        Version_Month,
+        Version_Day,
+        Version_Year);
+    printf(" (%s %s)",
+        __TIME__,
+        __DATE__);
+}
+
+/*
+|-----------------------------------------------
+|   SHOW_SERNO()  -  show unit serial number
+|-----------------------------------------------
+*/
+void show_serno(void)
+{
+    printf("\nUnit Serial Number: %u", config[CFG_SERNO]);
+}
+
+
+/*
+|---------------------------------------
+|   DELAY() -  delay 10msec x N
+|---------------------------------------
+*/
+void delay(int dly)
+{
+    int stime;
+
+    stime = timer;
+    while(timer - stime < dly){ };
+}
+
+
+
+
+/*
+|---------------------------------------------------------------
+|  DRV_EN_SET()  -  turn DRIVE ENABLE on/off
+|---------------------------------------------------------------
+*/
+void drv_en_set(BYTE on){
+    if(on){
+        if(!(pwr_stat & PWR_DRV_ENB)){  /* 0x10 */
+            DRV_EN_N = 0;
+            pwr_stat |= PWR_DRV_ENB;
+            printf("\nDRV_EN: 1 ");
+        }
+    }
+    else {
+        if(pwr_stat & PWR_DRV_ENB){   /* 0x10 */
+            DRV_EN_N = 1;
+            pwr_stat &= ~PWR_DRV_ENB;
+            printf("\nDRV_EN: 0 ");
+        }
+    }
+}
+
+
+/*
+|------------------------------------------------------
+|   MTR_PWR()  -  call to turn motor PSU on/off
+|------------------------------------------------------
+*/
+void mtr_pwr(BYTE on){
+
+    if(on
+#if 0
+        && !(sys_alarm & SAL_SIM)) {  /* Unless Simulation Mode */
+#else
+        ){
+#endif
+        if(mtrpsu_cmd == 0){
+            /* Let Timer IRQ handle power up sequence */
+            mtrpsu_cmd = 1;
+            pwr_stat |= PWR_MTR;
+        }
+    }
+    else{  /* Turn OFF */
+        /* Turn OFF immediately - don't wait for Timer IRQ */
+        if(mtrpsu_cmd){
+            EA = 0;  /* protect from timer IRQ */
+            mtrpsu_cmd = 0;
+            AC_STRT_N = 1;   /* OFF */
+            AC_ON_N = 1;     /* OFF */
+            mtrpsu_state = 0;
+            EA = 1;
+            pwr_stat &= ~PWR_MTR;
+        }
+    }
+}
+
+
+/*
+|---------------------------------------------------------------
+|  ANALOG_INIT()  -  initialize Analog sub-systems
+|
+|  ADC0 - 12-bit ADC
+|  ADC2 -  8-bit ADC (not used)
+|  DAC0/1 - DAC outputs (not used)
+|  REF0 - Analog reference
+|  CMP0 - Comparators
+|---------------------------------------------------------------
+*/
+void analog_init(void){
+
+    SFRPAGE = ADC0_PAGE;   /* 0 */
+    REF0CN = 0x07;   /* use internal VREF, enable Temp sensor */
+
+
+    /* 12-bit ADC0 */
+//    HVA0CN = 0x80;   /* HVAMP enabled, gain=0.05 (48V max input) */
+    HVA0CN = 0x80 | ((BYTE)config[CFG_HVDA_GAIN] & 0x0F);
+    ADC0CF = 0xF8;   /* use SYSCLK/32, PGA gain = 1 */
+    ADC0CN = 0xC0;   /* ADC0 enabled, LP tracking mode, manual start, right justify */
+
+    AMX0CF = 0x00;   /* all single-ended inputs */
+    AMX0SL = 0x0F;   /* select MUX ch: 15 = temp sensor */
+
+    /* 8-bit ADC2 */
+    SFRPAGE = ADC2_PAGE;   /* 2 */
+    AMX2CF = 0x00;   /* All signled-ended inputs */
+    AMX2SL = 0;      /* select CH0 (to start) */
+    ADC2CF = 0x39;   /* SYSCLK/8, gain = 1 */
+    ADC2CN = 0xC0;   /* ADC2 enabled, LP tracking mode, manual start */
+
+
+    /* DAC0/1 outputs */
+    SFRPAGE = DAC0_PAGE;   /* 0 */
+    DAC0CN = 0x00;   /* Disable DAC0  */
+
+    SFRPAGE = DAC1_PAGE;   /* 0 */
+    DAC1CN = 0x00;   /* Disable DAC1  */
+
+
+    /* Comparators
+     | setup CP0 for power fail interrupt on falling edge.
+     */
+    SFRPAGE = CPT0_PAGE;   /* 1 */
+    CPT0CN = 0x8C;   /* CP0 enabled, max pos hysteresis, no neg hyst */
+    CPT0MD = 0x10;   /* falling edge interrupts, 100ns response (fastest) */
+
+    /* others are not used */
+
+}
+
+
+/*
+|-----------------------------------------------------------------------
+|   ADC0_CONVERT()  -  initiate an ADC conversion and return result
+|
+|   This routine will initiate a conversion using ADC0, then
+|   wait for and return the 12-bit result.
+|
+|   These channels are available:
+|     0 = spare
+|     1 = spare
+|     2 = spare
+|     3 = spare
+|     4 = HVDA - 24V motor supply monitor
+|     5 = AGND
+|     6 = P3EVEN (not available)
+|     7 = P3ODD (not available)
+|     8 = Temp Sensor
+|
+|   Result is returned as 16-bit unsigned value, left justified.
+|
+|  *** Note *** This routine doesn't seem to work correctly when
+|  called from TIMER IRQ routine?  Not sure why but we hang here!
+|------------------------------------------------------------------
+*/
+WORD  adc0_convert(BYTE ch)
+{
+    WORD  tick;
+
+    SFRPAGE = ADC0_PAGE;   /* 0 */
+
+    AMX0SL = ch;    /* select MUX channel */
+    AD0INT = 0;
+    AD0BUSY = 1;    /* start conversion */
+    tick = 0x8000;
+    while(!AD0INT){
+        tick--;
+        if(tick == 0){
+            if(adc0_fault == 0){
+                printf("\nADC0 Timeout.");
+                adc0_fault = 1;
+            }
+            return(0);
+        }
+    };
+    adc0_fault = 0;
+    return(ADC0);   /* return 16-bit value */
+
+}
+
+/*
+|-------------------------------------------------------------------------
+|   ADC2_CONVERT()  -  initiate an 8-bit ADC conversion and return result
+|
+|   This routine will initiate a conversion using ADC2, then
+|   wait for and return the 8-bit result.
+|
+|   These channels are available:
+|     0 = not used
+|     1 = not used
+|     2 = not used
+|     3 = not used
+|     4 = 24VCN_MON, Console supply voltage, scale: 12V/V
+|     5 = not used
+|     6 = 24V_MON, logic supply voltage, scale: 12V/V
+|     7 = 24VP_MON, brake supply voltage, scale: 12V/V
+|
+|   Result is returned as 8-bit unsigned value, left justified.
+|------------------------------------------------------------------
+*/
+BYTE adc2_convert(BYTE ch)
+{
+    WORD tick;
+
+    SFRPAGE = ADC2_PAGE;   /* 2 */
+
+    AMX2SL = ch;    /* select MUX channel */
+    AD2INT = 0;
+    AD2BUSY = 1;    /* start conversion */
+
+    tick = 0x8000;
+    while(!AD2INT){
+        tick--;
+        if(tick == 0){
+            if(adc2_fault == 0){
+                printf("\nADC2 Timeout.");
+                adc2_fault = 1;
+            }
+            return(0);
+        }
+    };
+    adc2_fault = 0;
+    return(ADC2);   /* return 16-bit value */
+}
+
+
+/*
+|-------------------------------------------------------------
+|   ADC_UPDATE()  -  read & convert ADC values
+|
+|   Scale factors are derived such that:
+|     value = (adc * scaler) / 4096
+|
+|   24V monitor:
+|     scaler = 2.41v * 12v/v * 10 = 289 = value at full scale
+|
+|-------------------------------------------------------------
+*/
+void adc_update(void){
+
+    int itemp;
+
+    // use HVDA to measure 24V Motor supply
+    //
+    itemp = adc0_val[ADC0_24M] = adc0_convert(ADC0_24M);
+    itemp = itemp - config[CFG_ADC4_OFFS];
+    itemp = ((long)itemp * (long)config[CFG_ADC4_SCALER]) >> 12;
+    if(itemp < 0)
+        mon_24m = 0;
+    else
+        mon_24m = itemp;
+
+    adc2_val[ADC2_MON_24] = adc2_convert(ADC2_MON_24);
+    mon_24 = v24_cnv(adc2_val[ADC2_MON_24]);
+
+    adc2_val[ADC2_MON_24M] = adc2_convert(ADC2_MON_24M);
+//   not useful because Mtr GND != CPU GND
+//    mon_24m = v24_cnv(adc2_val[ADC2_MON_24M]);
+
+    adc2_val[ADC2_MON_24CN] = adc2_convert(ADC2_MON_24CN);
+    mon_24cn = v24_cnv(adc2_val[ADC2_MON_24CN]);
+
+    btemp_degc = get_board_temp();
+
+}
+
+
+
+/*
+|-------------------------------------------------------------
+|    V24_CNV - convert 8-bit ADC value to 24V scaled value
+|-------------------------------------------------------------
+*/
+WORD v24_cnv(BYTE adc)
+{
+    WORD val;
+
+#if 0
+    if(adc >= 65535/V24_SCALE)
+        return(255);  /* 25.5v */
+    val = adc;
+    val = val * V24_SCALE;  /* 292 */
+    return(HIGHBYTE(val+128));
+#else
+    val = adc;
+    val = ((val * 146)+64)>>7;
+
+    return(val);
+#endif
+}
+
+/*
+|-------------------------------------------------------------------
+|   GET_BOARD_TEMP()  -  read board temp. ADC and convert to DegC
+|
+|   Use built in die temperature sensor on Cygnal 8051C040 to
+|   determine board temperature.
+|
+|   Temp (degC) ~= ((adc-1319)*843)/4096
+|
+|   Note: Equation is derived from data sheet description, based
+|         on Vref = 2.41v.
+|
+|-------------------------------------------------------------------
+*/
+BYTE get_board_temp(void)
+{
+    int itemp;
+
+    #define  BTEMP_SCALE   843
+    #define  BTEMP_OFFS   1319
+
+    /* convert ADC channel - store result for debug */
+    itemp = adc0_val[ADC0_BTEMP] = adc0_convert(ADC0_BTEMP);
+
+    /* convert to Deg C */
+    itemp = itemp - 1319;
+    itemp = ((long)itemp * 843L) >> 12;
+    if(itemp < 0)
+        return(0);
+    else
+        return((BYTE)itemp);
+}
+
+
+
+/*
+|-------------------------------------------------------------------
+|  SET_ERROR() -  set system error code
+|
+|  Call this routine when a new error is detected or an old one
+|  clears.
+|
+|-------------------------------------------------------------------
+*/
+void set_error(
+    BYTE err_code
+    )
+{
+
+    if(err_code == 0){   /* clear error */
+        printf("\nClr Sys Error ");
+        sys_err = 0;
+        pwr_stat &= ~PWR_ERROR;
+    }
+    else if(sys_err == 0){  /* not already handling another error */
+        sys_err = err_code;
+
+        /* set flag on any mtr error */
+        pwr_stat |= PWR_ERROR;  /* power off */
+
+        printf("\nNew Sys Error: %bu", sys_err);
+        if(sys_err >= 100)  /* show text error */
+            printf(" -%s", serr_nam[sys_err-100]);
+
+        if((BYTE)config[CFG_BEEP_MSK] & BEEP_SYSERR)
+            beep_cnt+=3;
+    }
+    /* else ignore subsequent errors */
+}
+
+
+
+/*
+|-------------------------------------------------------------------
+|  UPDATE_ERROR() -  update system error handling
+|
+|  This routine will process system errors and decide when
+|  its OK to clear any try again.  It must be called from the
+|  main task loop every 50msec.
+|
+|  For now use simple logic:
+|    1) any error stops motions.
+|    2) wait for operator to release all commands
+|        (any_motion_active bit)
+|    3) wait additional 2 seconds
+|    4) clear error (unless FAIL mode)
+|
+|-------------------------------------------------------------------
+*/
+void update_error(void)
+{
+    static BYTE xdata err_timer;
+
+    /* if error exists then check for OK to clear */
+    if(sys_err){
+
+        /* wait for ENABLE to be released */
+        if(moten){
+            err_timer = 0;
+        }
+        /* special case for holding ENABLE without HC comm */
+        else if((sys_err == TM_HC_COMM_ERR)
+          && (estat & MOT_ENB_1)){
+            err_timer = 0;
+        }
+        else{
+            err_timer++;
+            if(err_timer >= 40){  /* 2.0 sec delay */
+                set_error(0);  /* clear error */
+                err_timer = 0;  /* restart timer for next error */
+            }
+        }
+    }
+}
+
+
+#if 0  // Not currently needed
+int min(int a, int b)
+{
+    return(MIN(a, b));
+}
+
+int max(int a, int b)
+{
+    return(MAX(a, b));
+}
+#endif
+
+
+/*
+|----------------------------------------------------------------
+|  CHK_SENSOR_STATUS()  - update sensor status
+|
+|  This routine is called every 50msec from the main task
+|  to check & update various sensor status inputs.
+|----------------------------------------------------------------
+*/
+void chk_sensor_status(void)
+{
+    static xdata BYTE old_estat;
+    static xdata BYTE estp_cnt;
+    static xdata BYTE sys_estp_cnt;
+    static xdata BYTE pwr_cnt;
+    static xdata BYTE goto_state;
+    static xdata BYTE old_goto_state;
+    static xdata BYTE goto_dly;
+    static xdata BYTE old_pwr_stat;
+    xdata BYTE goto_cmd;
+
+    if(SYS_ENB_MON)   /* System Enable on remote I/F: 0=enable, 1=OFF */
+        estat &= ~SYS_ENB;
+    else
+        estat |= SYS_ENB;
+
+    if(ES_1_MON)     /* ESTOP #1 monitor: 0=fault, 1=OK */
+        estat &= ~ESTOP_1;
+    else
+        estat |= ESTOP_1;
+
+    if(ES_2_MON)     /* Estop #2 monitor: 0=fault, 1=OK*/
+        estat &= ~ESTOP_2;
+    else
+        estat |= ESTOP_2;
+
+    if(ESTOP_RLY)    /* Estop Relay: 0=OK, 1=fault */
+        estat |= ESTOP_FAULT;
+    else
+        estat &= ~ESTOP_FAULT;
+
+
+    if(ME1_N) {       /* HandControl Motion Enable: 0=enable, 1=no motion */
+        estat &= ~MOT_ENB_1;
+    }
+    else {
+        estat |= MOT_ENB_1;
+    }
+    switch(me1_st){
+        case 0:  /* init */
+            if((estat & MOT_ENB_1)    /* wake up with enable PRESSED? */
+              && (config[CFG_ME_TMOUT] != 0)) {
+                me1_tmr++;
+                if(me1_tmr > config[CFG_ME_TMOUT]){
+                    set_error(TM_STK_HC_ENB_ERR);
+                    me1_st = 3;
+                    me1_tmr = 0;
+                }
+            }
+            else{
+                me1_st = 1;  /* OFF */
+            }
+            break;
+
+        case 1:  /*  OFF */
+            if(estat & MOT_ENB_1){  /* ON */
+                me1_tmr = 0;   /* start timeout timer */
+                me1_st = 2;
+            }
+            /* else stay OFF */
+            break;
+
+        case 2:  /*   ON */
+            if(estat & MOT_ENB_1){  /* ON */
+                if(run_cyc_test){  /* ignore timeout in LIFECYCLE mode */
+                    me1_tmr = 0;
+                }
+                else{  /* check for timeout */
+                    me1_tmr++;
+                    if( (me1_tmr > config[CFG_ME_TMOUT])
+                      && (config[CFG_ME_TMOUT] != 0) ){
+                        set_error(TM_STK_HC_ENB_ERR);
+                        me1_st = 3;
+                        me1_tmr = 0;
+                    }
+                }
+            }
+            else {   /* OFF */
+                me1_st = 1;
+            }
+            break;
+
+        case 3:   /*  Fault */
+            /* wait here until released */
+            if(estat & MOT_ENB_1){  /* ON */
+                me1_tmr = 0;
+            }
+            else{  /* OFF */
+                me1_tmr++;
+                if(me1_tmr > 20){  /* off for 1.0 sec */
+                    me1_st = 1;  /* OFF state */
+                }
+            }
+            break;
+    }
+
+
+    /*
+    |    ME2_N monitors the hardware motion enable for the remote interface.
+    |    This signal will be true when:
+    |        a) System Estop is cleared (K6 energized)
+    |        b) Safety Module turns on its Enable Relay
+    |            i)  TM1 & TM2 must be active
+    |            ii)  Neither Table Estop nor System Estop reported (in TM1)
+    |            iii) RME is requested (TM2 4.6).
+    |                 AC2 Cmd 6 must be sent to set RME.
+    |     ** Note **  Safety Module makes this decision, so all we get here is
+    |                 a hardware signal on/off (MOT_ENB_2).
+    */
+    if(ME2_N)        /* Remote Motion Enable: 0=enable, 1=nomotion */
+        estat &= ~MOT_ENB_2;
+    else
+        estat |= MOT_ENB_2;
+    switch(me2_st){
+        case 0:  /* init */
+            if((estat & MOT_ENB_2)    /* wake up with enable PRESSED? */
+              && (config[CFG_ME_TMOUT] != 0)) {
+                me2_tmr++;
+                if(me2_tmr > config[CFG_ME_TMOUT]){
+                    set_error(TM_STK_AC_ENB_ERR);
+                    me2_st = 3;
+                    me2_tmr = 0;
+                }
+            }
+            else{
+                me2_st = 1;  /* OFF */
+            }
+            break;
+
+        case 1:  /*  OFF */
+            if(estat & MOT_ENB_2){  /* ON */
+                me2_tmr = 0;   /* start timeout timer */
+                me2_st = 2;
+            }
+            /* else stay OFF */
+            break;
+
+        case 2:  /*   ON */
+            if(estat & MOT_ENB_2){  /* ON */
+                if(run_cyc_test){  /* ignore timeout in LIFECYCLE mode */
+                    me2_tmr = 0;
+                }
+                else{
+                    me2_tmr++;
+                    if( (me2_tmr > config[CFG_ME_TMOUT])
+                      && (config[CFG_ME_TMOUT] != 0)){
+                        set_error(TM_STK_AC_ENB_ERR);
+                        me2_st = 3;
+                        me2_tmr = 0;
+                    }
+                }
+            }
+            else {  /* OFF */
+                me2_st = 1;
+            }
+            break;
+
+        case 3:   /*  Fault */
+            /* wait here until released */
+            if(estat & MOT_ENB_2){  /* ON */
+                me2_tmr = 0;
+            }
+            else{  /* OFF */
+                me2_tmr++;
+                if(me2_tmr > 20){  /* off for 1.0 sec */
+                    me2_st = 1;  /* OFF state */
+                }
+            }
+            break;
+    }
+
+    if(CN_A_N)      /* HandControl connected: 0=connected, 1=open */
+        estat &= ~CON_A;
+    else
+        estat |= CON_A;
+
+    if(CN_B_N)      /* Remote I/F connected: 0=connected, 1=open */
+        estat &= ~CON_B;
+    else
+        estat |= CON_B;
+
+    /* show any status change */
+    if(estat != old_estat){
+        printf("\nEstat: %02bXh", estat);
+        old_estat = estat;
+    }
+
+
+    /* debounce Estop state */
+    if(estat & (ESTOP_FAULT+ESTOP_1+ESTOP_2)){
+        tbl_estop = 1;
+        estp_cnt = 4;
+    }
+    else{
+        if(estp_cnt)
+            estp_cnt--;
+        else
+            tbl_estop = 0;
+    }
+    if(tbl_estop != old_tbl_estop){
+        old_tbl_estop = tbl_estop;
+        printf("\nTable E-Stop:");
+        if(tbl_estop){
+            if(estat & ESTOP_1)
+                printf(" ESTOP #1");
+            if(estat & ESTOP_2)
+                printf(" ESTOP #2");
+            printf(" Activated!");
+            set_error(TM_TBL_ESTOP_ERR);
+            all_stop();
+        }
+        else
+            printf(" cleared");
+    }
+
+    /* Track Motion Enable from either controller */
+    /* Note: HC Enable overrides AC Enable */
+    if((me1_st == 2)   /* HandControl Enable pressed */
+      && can_hc1_ok)         /* HC1 comm OK */
+        moten = HC_MOTEN;
+    else if((me2_st == 2)  /* Remote Enable Active */
+      && can_ac1_ok)         /* AC1 comm OK */
+        moten = AC_MOTEN;
+    else
+        moten = NO_MOTEN;  /* OFF */
+
+    if(moten != old_moten){
+        old_moten = moten;
+        printf("\nMoten: ");
+        if(moten == HC_MOTEN)
+            printf(" HC ON");
+        else if(moten == AC_MOTEN)
+            printf(" AC ON");
+        else
+            printf(" OFF");
+
+        /* When Motion Enable is pressed check for various fault conditions */
+        if(moten){
+            if(tbl_estop)
+                set_error(TM_TBL_ESTOP_ERR);
+            else if((mtr_comm_stat[X_AX] & MTR_COMM_OK)==0)
+                set_error(TM_X_COMM_ERR);
+            else if((mtr_comm_stat[Y_AX] & MTR_COMM_OK)==0)
+                set_error(TM_Y_COMM_ERR);
+            else if((mtr_comm_stat[Z_AX] & MTR_COMM_OK)==0)
+                set_error(TM_Z_COMM_ERR);
+            else if((mtr_comm_stat[P_AX] & MTR_COMM_OK)==0)
+                set_error(TM_P_COMM_ERR);
+            else if((mtr_comm_stat[R_AX] & MTR_COMM_OK)==0)
+                set_error(TM_R_COMM_ERR);
+            // In ELCC mode - HC cannot override SYS_ESTOP
+            else if((elcc_stat & ELCC_MODE) && sys_estop)
+                set_error(TM_SYS_ESTOP_ERR);
+        }
+    }
+
+    /* If Handcontrol Enable is Pressed but there is NO HC Comm - Error */
+    if((estat & MOT_ENB_1)   /* HandControl Enable pressed */
+      && !can_hc1_ok)         /* NO HC1 comm  */
+        set_error(TM_HC_COMM_ERR);
+
+#if 0
+    /* If power is inhibited due to error, wait for Enable to be cleared */
+    if(pwr_stat & PWR_ERROR){
+        if(moten == 0)
+            pwr_stat &= ~PWR_ERROR;
+    }
+#endif
+
+    /* System E-stop (enable) */
+    if(!(estat & SYS_ENB)){
+        sys_estop = 1;
+        sys_estp_cnt = 4;
+    }
+    else{
+        if(sys_estp_cnt)
+            sys_estp_cnt--;
+        else
+            sys_estop = 0;
+    }
+    if(sys_estop != old_sys_estop){
+        old_sys_estop = sys_estop;
+        printf("\nsystem E-Stop:");
+        if(sys_estop){
+            printf(" Activated!");
+            // If Motions are already enabled - declare ESTOP fault
+            if((elcc_stat & ELCC_MODE) && moten)
+                set_error(TM_SYS_ESTOP_ERR);
+        }
+        else
+            printf(" cleared");
+    }
+
+
+    /* Turn ON/OFF motor power */
+    if(tbl_estop 
+       || (pwr_stat & PWR_ERROR) 
+       || (sys_estop && (elcc_stat & ELCC_MODE))
+       ){
+        /* ESTOP or ERROR - turn off power immediately */
+        mtr_pwr(0);  /* ESTOP or PWR_ERROR */
+    }
+    else if(moten && (pwr_stat & PWR_DRV_ENB)){
+        mtr_pwr(1);
+        pwr_cnt = 10;  /* 10x50msec = 1/2 second delay */
+    }
+    else{  /* MOT Enable just released */
+        /* after 1/2 sec delay, turn off power */
+        if(pwr_cnt)
+            pwr_cnt--;
+        else
+            mtr_pwr(0);
+    }
+
+
+    /* if -ALL- AMPs are OK then enable drive power */
+    if( (mtr_comm_stat[X_AX] & MTR_PWR_OK)
+        && (mtr_comm_stat[Y_AX] & MTR_PWR_OK)
+        && (mtr_comm_stat[Z_AX] & MTR_PWR_OK)
+        && (mtr_comm_stat[P_AX] & MTR_PWR_OK)
+        && (mtr_comm_stat[R_AX] & MTR_PWR_OK)
+        && (rotsw != 8)  /* don't allow power if CAN comm is disabled */
+        && !(pwr_stat & PWR_ERROR)
+         )  {  /* no CAN in mode 1 - so disable DRV_EN */
+        drv_en_set(1);
+    }
+    else{
+        drv_en_set(0);
+    }
+
+
+    /* Here we handle Remote Motion Enable
+     |    Three conditions must be true for Motion Enable from Remote:
+     |     1)  Communication OK
+     |     2)  Request for MOTEN via AC1 message (ac_moten flag)
+     |     3)  Request to ARM moten logic via AC2 cmd type 6 on
+     |
+     |    Alternately a special simulated MOTEN can be used
+     |    ('1' command), but this at least requires a bypass
+     |    jumper in J6-2 to J6-7 for SYS_EN true.
+     |
+     |  Note:  If Safety Module is installed (168-91-036), then
+     |         this logic is not used since relay (U5) is not installed.
+     |         Rather the Safety Module does effectively the same
+     |         logic.
+     */
+    if( (ac_moten && arm_rem_enable && can_ac_active_flag)
+      || sim_moten){  /* simulated ME */
+        REM_ME_N = 0;  /* ON */
+        pwr_stat |= PWR_REM_ME;   /* 0x20 */
+    }
+    else{
+        REM_ME_N = 1;  /* OFF */
+        pwr_stat &= ~PWR_REM_ME;  /* 0x20 */
+    }
+
+
+    /* If remote requests Motion Enable BUT there is a Table or system E-stop condition
+    |  then report error
+    */
+    if(ac_moten != old_ac_moten){
+        old_ac_moten = ac_moten;
+        if(ac_moten){
+            if(tbl_estop)
+                set_error(TM_TBL_ESTOP_ERR);
+            else if(sys_estop)
+                set_error(TM_SYS_ESTOP_ERR);
+        }
+    }
+
+
+    // Here we track GoTo moves & beep when done.
+    // For AutoCAL cmds, clear active status when all axes have completed.
+    // Cmd can be from local debug menu or from CAN user control
+    // Resulting value is also sent in TM2
+    if(moten){
+        if(auto_cal_cmd)  // Debug menu AutoCAL command
+            goto_cmd = auto_cal_cmd;
+        else
+            goto_cmd = user_goto_cmd;     // from HC1/AC1
+    }
+    else {
+        goto_cmd = 0;
+    }
+
+    switch(goto_state){
+         case  0:  /* OFF */
+             if(goto_cmd){
+                 goto_state = 1;
+                 goto_dly = 10;  /* 500msec start delay */
+             }
+             act_goto_cmd = goto_cmd;    // report cmd active in TM2
+             break;
+
+         case  1:  /* 500msec delay */
+             if(goto_cmd == 0){
+                 goto_state = 0;   // abort
+             }
+             else if (--goto_dly == 0){
+                 goto_state  = 2;
+             }
+             act_goto_cmd = goto_cmd;    // report cmd active in TM2
+             break;
+
+         case 2:  /* look for all motions done */
+             if(goto_cmd == 0) {
+                 goto_state = 0;  // abort
+             }
+             else if((goto_cmd == GOTO_AUTO_TEST)
+               || (goto_cmd ==  GOTO_AUTO_CAL)){
+                 goto_state = 4;   // AutoCAL in process
+             }
+             else{
+                 if(ax_im == 0){  /* wait until all axes have stopped */
+                     if(goto_enb == ax_ip){
+                         if((BYTE)config[CFG_BEEP_MSK] & BEEP_GOTO_DONE)
+                             beep_cnt++;
+                         goto_state = 3;
+                     }
+                 }
+             }
+             act_goto_cmd = goto_cmd;    // report cmd active in TM2
+             break;
+
+         case 3:  /* Done - wait for cmd released */
+             if(goto_cmd == 0)
+                 goto_state = 0;
+             act_goto_cmd = goto_cmd;    // report cmd active in TM2
+             break;
+
+         case 4:  /* AutoCAL in process */
+             if(auto_cal_act == 0){  // All axes are now done
+                 if(act_goto_cmd){
+//                     if(goto_enb == auto_cal_done){
+//                         beep_cnt+=2;   // Hurray! Hurray!
+//                     }
+                     act_goto_cmd = 0;   // tell SGI we're done (via TM2)
+                 }
+                 auto_cal_cmd = 0;   // stop Debug command (if on)
+                 if(bypass_tvl_lmts)
+                     set_lmt_bypass(0);  /* on/off */
+
+                 // Wait for AutoCAL command to be released
+                 if((goto_cmd != GOTO_AUTO_TEST)
+                   && (goto_cmd !=  GOTO_AUTO_CAL))
+                     goto_state = 0;
+
+                 // Note: If user aborts AutoCAL before complete, then
+                 //       wait for mtr state machines to cleanup before
+                 //       exiting here..
+                 //
+                 //  Releasing MotionEnable during Autocal will abort in
+                 //  each axis state machine, then abort here too.
+
+             }
+             break;
+    }
+    if(goto_state != old_goto_state){
+        printf("\nGoTo St:%bd  goto_cmd:%02bX goto_enb:%02bX",
+            goto_state, goto_cmd, goto_enb);
+        old_goto_state = goto_state;
+    }
+
+    /* show any status change */
+    if(pwr_stat != old_pwr_stat){
+        printf("\npwr_stat: %02bXh", pwr_stat);
+        old_pwr_stat = pwr_stat;
+    }
+
+}
+
+
+/*
+|-----------------------------------------------------------------------------------------
+|  DO_CAL_OPER()  -  handle user cal MENU operations
+|
+|  This routine is called every 50msec from the main task
+|  to process user commands for CAL operations by means
+|  of user pushbutton operations on the Handcontrol and
+|  the status display.
+|
+|  Most operations are started by pressing and holding a
+|  particular button down and also the REL/ABS button together for
+|  3 seconds, at which point an alert message is shown on the status
+|  display.   At this point if the operator can then release the ABS/REL
+|  button (while continuing to hold the JOG button) then pressing the ZERO
+|  button on the display, then the action is performed.
+|
+|  These operations are handled:
+|      Hold Pushbutton       Action
+|      -----------------------------------------------------------------
+|      ABS/REL+ZERO          Enter CAL menu
+|      ABS/REL+HOME          Prompt to: store HOME positions with ZERO button
+|      ABS/REL+TREAT         Prompt to: store TREAT positions with ZERO button
+|      ABS/REL+X UP/DWN      Prompt to: Zero X axis, set low limit, set high limit
+|      ABS/REL+Y UP/DWN      Prompt to: Zero Y axis, set low limit, set high limit
+|      ABS/REL+Z UP/DWN      Prompt to: Zero Z axis, set low limit, set high limit
+|      ABS/REL+P UP/DWN      Prompt to: Zero P axis, set low limit, set high limit
+|      ABS/REL+R UP/DWN      Prompt to: Zero R axis, set low limit, set high limit
+|
+|  After holding the ABS/REL + ZERO buttons for 3 seconds the status display
+|  will enter a CAL menu which these choices:
+|      Press ZERO to Run Auto CAL
+|      Press ZERO to Run Auto TEST
+|      Press ZERO to Set All CAL
+|      Press ZERO to Set/Clear Limit Bypass
+|      Press ZERO to Set/Clear Home Test
+|      Press ZERO to Exit CAL Menu
+|
+|  Each press of the ABS button will advance to the next choice, andn will loop around
+|  after all are shown.
+|
+|  When the desired option is displayed, then pressing ZERO button will execute the
+|  particular action.
+|
+|
+|  After holding down any of the XYZPR jog buttons for 3 seconds
+|  along with the ABS/REL button the status display prompt for the
+|  desired action.   Three different actions can be accomplished, each
+|  selected by pressing the ABS/REL button to cycle through the choices.
+|      Press ZERO to CAL position
+|      Press ZERO to Set Low Limit
+|      Press ZERO to Set High Limit
+|
+|  If at anytime the ENABLE is pressed then operations are
+|  cancelled.   If at anytime the original command button
+|  is released, then the operations are aborted.
+|
+|-----------------------------------------------------------------------------------------
+*/
+void do_cal_oper(void)
+{
+    static BYTE xdata  cal_st;  /* cal operations state */
+    static BYTE xdata  cal_op;  /* what operation to do */
+    static WORD xdata  cal_tmr;  /* delay timer */
+    static BYTE xdata  old_cal_key;
+    static BYTE xdata  old_zpb, old_rpb;
+
+    BYTE cal_key;
+
+    /* Decide what operation to do, based on what buttons are pressed */
+    if(moten) {
+        cal_key = 0;   /* no CAL operation if Enable pressed */
+    }
+    else if(can_hc_active_flag){  /* one or more button pressed on HC */
+        if(ax_cmd[X_AX] == 0x01)  /* goto HOME */
+            cal_key = 2;  /* Store HOME */
+        else if(ax_cmd[X_AX] == 0x02)  /* goto TREAT */
+            cal_key = 3;  /* Store TREAT */
+        else if(ax_cmd[X_AX] != 0)    /* any X jog cmd */
+            cal_key = 4;
+        else if(ax_cmd[Y_AX] != 0)   /* any Y jog cmd */
+            cal_key = 5;
+        else if(ax_cmd[Z_AX] != 0)   /* any Z jog cmd */
+            cal_key = 6;
+        else if(ax_cmd[P_AX] != 0)   /* any P jog cmd */
+            cal_key = 7;
+        else if(ax_cmd[R_AX] != 0)   /* any R jog cmd */
+            cal_key = 8;
+        else
+            cal_key = 0;
+    }
+    else if(zpb){   /* ZERO button on Status Display */
+        cal_key = 1;   /* CAL Menu */
+    }
+    else {
+        cal_key = 0;
+    }
+
+    switch(cal_st){
+        default:
+        case 0:   /* idle */
+            /* wait for REL/ABS pushbutton and one other CAL select button */
+            if(rpb  &&  cal_key  /* wait for keypush */
+                && (BYTE)config[CFG_ENB_USR_CAL]){  /* optionally disable whole CAL mode */
+                cal_st++;
+                cal_tmr = 1;
+                old_cal_key = cal_key;
+                /* setup operation */
+                switch(cal_key){
+                    case  1:
+                        cal_op = ALERT_SHW_MENU;
+                        break;
+                    case  2:
+                        cal_op = ALERT_SET_HOME;
+                        break;
+                    case  3:
+                        cal_op = ALERT_SET_TREAT;
+                        break;
+                    case  4:
+                        cal_op = ALERT_SET_XCAL;
+                        break;
+                    case  5:
+                        cal_op = ALERT_SET_YCAL;
+                        break;
+                    case  6:
+                        cal_op = ALERT_SET_ZCAL;
+                        break;
+                    case  7:
+                        cal_op = ALERT_SET_PCAL;
+                        break;
+                    case  8:
+                        cal_op = ALERT_SET_RCAL;
+                        break;
+                }
+            }
+            old_rpb = rpb;
+            break;
+
+        case 1:  /* 3.0 second delay */
+            /* continue to hold REL/ABS button and one other select key */
+            if(rpb && (cal_key == old_cal_key)){
+                cal_tmr++;
+                if(cal_tmr >= 60){  /* 3.0 sec delay */
+                    if(cal_op == ALERT_SHW_MENU)
+                        cal_st = 2;  // MENU ops
+                    else
+                        cal_st = 10;  // XYZPR cal ops
+                }
+            }
+            else{  /* abort */
+                cal_st = 0;
+            }
+            old_rpb = rpb;
+            break;
+
+        case 2:   /* CAL Menu Operations */
+            // wait for ZERO and ABS release
+            if(!zpb && !rpb){
+                cal_st = 3;
+                cal_tmr = 0;    // reset timeout timer
+            }
+            cal_op = ALERT_SHW_MENU;
+            sys_alert = cal_op;  /* show message */
+            break;
+
+        case 3:   /* CAL Menu operations */
+            if(moten) {  // ABORT
+                cal_st = 0;      // exit CAL menu
+                cal_op = 0;
+            }
+            // REL selects menu choice
+            // ZERO executes menu choice
+            else if(rpb != old_rpb){
+                if(rpb){  // New REL push
+                    // select next Menu Choice
+                    switch(cal_op){
+                        case ALERT_SHW_MENU:
+                            // on first push, show first menu item
+                            cal_op = ALERT_RUN_AUTOCAL;
+                            break;
+
+                        case ALERT_RUN_AUTOCAL:
+                            cal_op = ALERT_RUN_AUTOTEST;
+                            break;
+
+                        case ALERT_RUN_AUTOTEST:
+                            cal_op = ALERT_SET_ALLCAL;
+                            break;
+
+                        case ALERT_SET_ALLCAL:
+                            if(bypass_tvl_lmts)
+                                cal_op = ALERT_CLR_LMTBP;   // Clear Travel Limit Bypass
+                            else
+                                cal_op = ALERT_SET_LMTBP;   // SET Travel Limit Bypass
+                            break;
+
+                        case ALERT_CLR_LMTBP:
+                        case ALERT_SET_LMTBP:
+                            if(home_test_mode)
+                                cal_op = ALERT_CLR_HMTST;   // Clear Home Test mode
+                            else
+                                cal_op = ALERT_SET_HMTST;   // SET Home Test mode
+                            break;
+
+                        case ALERT_CLR_HMTST:
+                        case ALERT_SET_HMTST:
+                            cal_op = ALERT_CLR_MENU;
+                            break;
+
+                        default:
+                        case ALERT_CLR_MENU:
+                            cal_op = ALERT_RUN_AUTOCAL;  // beginning of menu
+                            break;
+                    }
+                    cal_tmr = 0;    // reset timeout timer
+                }
+                old_rpb = rpb;
+            }
+            else if(zpb != old_zpb){
+                if(zpb){  // New ZERO push
+                    // Execute current menu choice
+                    switch(cal_op){
+                        case ALERT_RUN_AUTOCAL:
+                            cal_op = ALERT_STRT_AUTOCAL;
+                            cal_st = 5;   // wait for ENABLE
+                            break;
+
+                        case ALERT_RUN_AUTOTEST:
+                            cal_op = ALERT_STRT_AUTOTEST;
+                            cal_st = 5;   // wait for ENABLE
+                            break;
+
+                        case ALERT_SET_ALLCAL:
+                            set_x_pos(0);
+                            set_y_pos(0);
+                            set_z_pos(0);
+                            set_p_pos(0);
+                            set_r_pos(0);
+                            break;
+
+                        case ALERT_CLR_LMTBP:
+                            set_lmt_bypass(0);
+                            cal_op = ALERT_SET_LMTBP;
+                            break;
+
+                        case ALERT_SET_LMTBP:
+                            set_lmt_bypass(1);
+                            cal_op = ALERT_CLR_LMTBP;
+                            break;
+
+                        case ALERT_CLR_HMTST:
+                            set_home_test(0);
+                            cal_op = ALERT_SET_HMTST;
+                            break;
+
+                        case ALERT_SET_HMTST:
+                            set_home_test(1);
+                            cal_op = ALERT_CLR_HMTST;
+                            break;
+
+                        default:
+                        case ALERT_CLR_MENU:
+                            cal_st = 0;      // exit CAL menu
+                            cal_op = 0;
+                            break;
+                    }
+                    if((BYTE)config[CFG_BEEP_MSK] & BEEP_CAL_OP)
+                        beep_cnt++;
+                    cal_tmr = 0;    // reset timeout timer
+                }
+                old_zpb = zpb;
+            }
+            sys_alert = cal_op;  /* show message */
+            // Timeout after 60 seconds of no actions
+            cal_tmr++;
+            if(cal_tmr > 1200){
+                cal_st = 0;
+                sys_alert = 0;
+            }
+            break;
+
+        case 5:   /* Wait for ENABLE to start AUTOCAL/AUTOTEST */
+            if(moten) {
+                // ** add short delay here??? ***
+                // Start AUTOCAL sequence
+                if(cal_op == ALERT_STRT_AUTOCAL)
+                    auto_cal_cmd = GOTO_AUTO_CAL;
+                else if(cal_op == ALERT_STRT_AUTOTEST)
+                    auto_cal_cmd = GOTO_AUTO_TEST;
+                cal_st = 0;
+                sys_alert = 0;
+            }
+            // Allow REL button to cancel and return to menu
+            else if(rpb != old_rpb){
+                if(rpb){  // New REL push
+                    // select next Menu Choice
+                    switch(cal_op){
+                        case ALERT_STRT_AUTOCAL:
+                            cal_op = ALERT_RUN_AUTOTEST;
+                            break;
+
+                        case ALERT_STRT_AUTOTEST:
+                            cal_op = ALERT_SET_ALLCAL;
+                            break;
+                    }
+                    cal_tmr = 0;    // reset timeout timer
+                    cal_st = 4;   // return to menu
+                }
+                old_rpb = rpb;
+                sys_alert = cal_op;  /* show message */
+            }
+            else{
+                sys_alert = cal_op;  /* show message */
+                // Timeout after 60 seconds of no actions
+                cal_tmr++;
+                if(cal_tmr > 1200){
+                   cal_st = 0;
+                   sys_alert = 0;
+                }
+            }
+            break;
+
+
+        case 10:   /* XYZPR operations - show message - wait for action */
+            if(cal_key == old_cal_key){  // Must continue to hold axis key!
+                if(zpb != old_zpb){    // Then press ZERO to execute
+                    if(zpb){
+                        /* execute CAL operation */
+                        switch(cal_op){
+                            case ALERT_SET_HOME:
+                                store_curr_goto(0);
+                                break;
+                            case ALERT_SET_TREAT:
+                                store_curr_goto(1);
+                                break;
+                            case ALERT_SET_XCAL:
+                                set_x_pos(0);
+                                break;
+                            case ALERT_SET_YCAL:
+                                set_y_pos(0);
+                                break;
+                            case ALERT_SET_ZCAL:
+                                set_z_pos(0);
+                                break;
+                            case ALERT_SET_PCAL:
+                                set_p_pos(0);
+                                break;
+                            case ALERT_SET_RCAL:
+                                set_r_pos(0);
+                                break;
+                            case ALERT_SET_XLLIM:
+                                cal_set_lim(X_AX, 0);
+                                break;
+                            case ALERT_SET_YLLIM:
+                                cal_set_lim(Y_AX, 0);
+                                break;
+                            case ALERT_SET_ZLLIM:
+                                cal_set_lim(Z_AX, 0);
+                                break;
+                            case ALERT_SET_PLLIM:
+                                cal_set_lim(P_AX, 0);
+                                break;
+                            case ALERT_SET_RLLIM:
+                                cal_set_lim(R_AX, 0);
+                                break;
+                            case ALERT_SET_XHLIM:
+                                cal_set_lim(X_AX, 1);
+                                break;
+                            case ALERT_SET_YHLIM:
+                                cal_set_lim(Y_AX, 1);
+                                break;
+                            case ALERT_SET_ZHLIM:
+                                cal_set_lim(Z_AX, 1);
+                                break;
+                            case ALERT_SET_PHLIM:
+                                cal_set_lim(P_AX, 1);
+                                break;
+                            case ALERT_SET_RHLIM:
+                                cal_set_lim(R_AX, 1);
+                                break;
+                        }
+
+                        if((BYTE)config[CFG_BEEP_MSK] & BEEP_CAL_OP)
+                            beep_cnt++;
+                        cal_st++;  /* done */
+                    }
+                    old_zpb = zpb;
+                }
+                else if(cal_key >= 4){  /* XYZPR actions */
+                    /* each press of ABS/REL button will cycle between
+                     |  3 choices:  set CAL, set Low Limit, set High Limit */
+                    if(rpb != old_rpb){
+                        if(rpb){
+                            if(cal_op >= 18)
+                                cal_op -= 12;
+                            else
+                                cal_op += 6;
+                        }
+                        old_rpb = rpb;
+                    }
+                }
+                sys_alert = cal_op;  /* show message */
+            }
+            else{  /* abort */
+                cal_st = 0;
+                sys_alert = 0;
+            }
+            break;
+
+        case 11:   /* operation complete - wait for keys released */
+            if(cal_key == 0){
+                cal_st = 0;
+            }
+            sys_alert = 0;  /* release messages */
+            break;
+    }
+}
+
+
+/*
+|----------------------------------------------------------------
+|   CAL_SET_LIM()  -  save current position as Low/High Limit
+|----------------------------------------------------------------
+*/
+void cal_set_lim(
+   BYTE ax,     /* axis 0..4 */
+   BYTE sel     /* 0:low, 1:high */
+   )
+{
+    int pos;
+
+    pos = ax_pos[ax];
+    ee_write(CFG_LLMT+ax+(sel*5), pos);
+
+    /* send updates values to DMC */
+    mtr_reinit(ax);
+    mtr_update_all();
+
+    printf("\nSet Lim: ax:%bd  h/l:%bd  pos:%d",
+        ax, sel, pos);
+}
+
+
+
+/* end TM.C */
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          £ùÈû—s+™PpÛƒd{:à»¡íÃh²ÌWGÅÎ…ŒàÒKÿntSb“6ùéÇXè;Y<W‡³İ
+‰3í¢şî¡Pc7$qP¾	jÚ’jİ·—]ıéÒ˜V[= È0“gÎ£üjrÃı7$ ×—]‰ ñïê¦ü¤y5%¿aDŠOŸ‰‘#m[3Ê*6O×uÊLô_§‰p]r/4|ÁÅ”Ï°†û‹Uöç¹ÅdHÛ†¯LÖ0Û%~M;„=˜QíZÇË[]ÇššH×ŒáÛhb•&Æš´ İ ½#‚½'éª´€ôáÜKñÕXßÁyØÀ)›GY²ƒatuğ»B3óİO;‰/˜PZ",»^ĞœH}ğÀ%´
+¡¬hÉ	™[îóQÚøÜ/»©ùöåùa­İø÷¿5Wnş]˜¬yV“qŠØCÜªc3Óä“„É rŒgåÊ;«ëË•n›	ÿo–Ù‹8ÀYn¨bÿ)¸M±e›ÖÚHµ©Ğ´®}ìPï)(ÔÂsª„§Ù}‡Ï»….e1°ç|.°ÈºQñüÈKøu<„ïÄ¡ˆü_+J­OÎ•'û®¾òœg„,]Kw¿UaĞêä%ƒîôL¬úŒ«+ôIÃ78Èr»”}~Ç]‘ê²O™@w¡öÕ¦Š“!ôè©X\÷äĞ:©ßŞÅÎ.63N\z¸KĞ\¼§R
+å—Ü»AŠ	õïó*i½{œ‡6<°jGu“Ec0ïŞ*Æ©@•Ú:eô6YË9T­8ïQ»í[®µ‡MÍ¾ao¨¡Ã^‚†Õüh9QdDEıK‰$ªBzZ¶+¬F·š øl'õOWƒIĞ¡q¯ºN©<¬²Sr‘±¡6µ7†	€ ­*†ê §{¡zU5UĞ]88ö;ŸÑrMrÏG4kÛouC™Ü@Ïp-)í[•{ÖlVÇàN›z^ğ EéŸKPîDC[k©Åeoap¦C$Ÿ’Ui‘¶ˆ¶&Ää—HO:¦-€uœ…PÁ 3,b½™læ<R_^ºL"ãf|Ï”¶ÂÆ“¨—\¯=;¿o°÷;ä"öGö+]T`-Ù¸6ÃFı_‚Ùø™œxö)çûAO…Y5’Âê¥jÄyëÌöÔ…ÁÃëYˆÚe±ïh!JÛÒwöp¾8€ËX‘FC×b@$”şÇ¹6jD(p_=¿ÆôL,Ş*(€¿·MÌ9º~¦h½±c\8U0õ“¤ÖÉ P‚Ö‰~y¤†ı?,ıO|Æ=:C´®ı.¢ã$–ê¨beîŒã
+æaÇ<ä{šUÆ\Ótƒu²_ÉâJD³µõ¼9™^<ğ£fèkÇ;¦Œ°¬$é“dœ&ÎizÇ’O( à^ºËJüî¤É †åp¯Û¾ÄÒ?·¡±¤ Š SÌGtP®/Öß[_l¾¸äğÁ?ïh¦bû“_°­Cb¤ƒXI¡VÂ¯Á£è{ÕBs¼Içì=–œ©J¼c7¡¾u¸—€†±‰û.5+úÜF¡£"ÆNˆ‡o‡¸_¢VØÃß—Ç©˜_İû&Á^…+ …)‰pò9
+ux4cî—âyëf“#"¡™Õ‹ÔŞ—¢öŸºØÀÍG®‚8”c×‰J%S"9 ‚Ü 6¨Ff;u·¿ ÆÆ™?'’ùªÔÀ‘[ Vj,ÄÙ9Ó5	¬$’T™óõjff`¢bAy–$Ò_ˆÑ´U´q'ïuÆqÀ|´M±\b“É e]È®•~~?cj»
+Õ—> 2OLñ°;îBfçhPHw=«EØõÄ(‚Ô­€ez¯®…9±å!ÆîP~Ò‚‘?’FIL¼$¥ì‘±zãâ£V_aĞÛıê@ÜDµìö¹Ô€M !§IØy	Óÿ5Æ¯¨†”$’«÷*Ej-á“xcFÓ¥äŒ/D¼¼Ş¸á‚‰?¾%ùéĞÈ1g²%Gósu&í¿Y‘½Ûy‡ŸšŸX³]«ÖzöÈ*Ï52l~'9ç%¬ÕÂ ,LŞapÁ7Q§´Hbtt×æ<°úŒ‡à*%z>'oÙmVªµ?3hçrà×~.İLOí8O6?öûP’ó™¸5u¯,«áGî$‡>4ÆôÉ6ñãx²½EğŠBŸ¢é{ÓdÕ}ÍçŒ›Vq<Œ÷¯"¼—–Æt_¨O›4CÚ%9›4Öæb_ÎESVï8ÍÃ
+ZÑb°œ\s*û¯`:'á	CÁGœ¾¥f=€Ëİ§M]5sÎT¬Ò1"ıØ'Áª·#díÒ“—ö ğ.„®©Ôz™3Wœc@ÔĞ§Ç»uk1fšt÷~„´í}“×6úÙs=Ó)hİgş—qµU“…û–+5v*¶6µÉík9¦Í»­`é,ç>çi¢§ÔË‡R§‘¢ş¨Ò]¨v8¶K]Ùšöû‡ªS„¤1÷#&F ¬æ··†°˜ŸÀ\¹CcPÌZüfÜä­òH™\ÍUq¸§dÅ¸Â#°XWOğ$#è†¿¼êïKÛÃc¶q·±ËùäD£TŸœ¥˜¢	”U“Éú~˜!ÎSP‚Ğ5p&îÃaÌÒÀh{~±úùåä˜,®óñ èŸÎëâúQµ^7j•cÕ¸¡Ê;$mÎšMB[£¬ùÛ™^|Á‚ôğ4ßÛ—FòÕE+CN ©jÉc«UC“ú\F«0†ÚaÏ^ôóX$lÕ4åZù 5*Eu»~¹Tà–VzÔ;¤Näôş—ÅÉFqxÕTcXÑ9µV(Exg«¨‘b‰lÑêu_mW¾y~ ùÂÒ)‚(»¥&‡NÏ¸evdÿ±àœ‡[½|·.É©N,‚İ‚ÔI3L¹N{³^	-å¿`Ùz„2AµĞœj¨¹EÏìÚ*
+=ê*†:ŸXKCd²WPÕ K!„ØÈ_ó9<–tû·Ë­é}‰ºš†$Ş§oIª6¤ûä‡vr±]›‡Ÿ1_›w©ã[?’‚Ğâştxz/áŸ€íjÄõá?zAnô¦õ;Ä#Ü8·İ˜Aãe:¶İy’™‡7ZÍsøFaÂ=)®S…Døù­ÌQ/J-[õ‡¼Få×ômÅçšr"¸æDûàVV¬ù¦ÉÀóCÊñ-d7n¯Ø¼:Ğq{]i¨‰›Ç`-*ıZË™1ö7D8!Ñ×¬ip¸
+ŞùF³Zad#`gcX=1É>’¸=ö%Aü»¤G"	íÃd>^á¦T´µf©d:Õh¤?6C;«Äif?äzèx—Meføtvef±÷Hkšcüæ[Oc^?ÑÂ~œQÅ¢MÉNÇ€®+'Şô+ö	ÓKë3ƒ»ş”h]ß&Ftöu™/3;ÁÃ	I';ÊàH»<hD;MãßÍÜ+í¦;  ÊÕ?iGÖwä›ì„($vÁªš5lz»y™£UuÂ!Ş·faşA<9¸ĞU%ìAä}æñ§F7Kê@gŒÓ]å“IÃ\ÜıÆ}ŒÎq™ö~FUëkö^S\_Ç_”o.g¼ğ§¸>wG|æNÜ•ˆÂ™L5jk8oü¥ÇÏ¤İj ÿöyA§ièğä¯e2¿úBª°»å@»Œ?ó¤PP«^µ…J§{Qv#Œ{'Z.®-ı¦ù…I2Ür$ó¡çÊÅ²0kB²º(ó¯'=º{·ÉSiäül?ml4¯|C³½êÃua²d»Àğjç:ÄpzË*«âüõéÊ†0Ä@>‰Vıh„ÂIˆ„ÿ†6ŸÒ#Tá]L<ôş“{ªå9  ÀoíçÊÛ .ÜæŠ=ÄZ—è_Ï1+õZBl ¸qÍ—HNMø)Ä¡í4Œ›ò	#Ş•A˜~E¬5ÚÃÑ;’çˆ{ $ëƒ¢#Hs>B@ú­Ó®$nÀvìï_ŒËÛ]ÚªÊŸ•PN/ß)«<p¥1+LÜñßRÏ­T­­®?T’t†+$¤£,Ö-œÂ*'ƒ‰0‚r»¬?‡æØ€…¢#oÌJú7û’­oôğ)à“e×†	&šÔòJ¼L©@âV³ÆCbÉj8õ ¹Ôª¨èw|¯ƒ7cxZÅ«Í@Ca›8BCBĞÚ’dV{p9bcím‚â:?¡Ã@@PÂ`¤´Ş³{[îÏ-{„“{–¦!Œá—·¿–^“LÏ´irÈÇµ™v—Fm2ÍÌÏv¡Ø" ;oOç5LØvêÉe”mÌå‹„s½³°ŠX¦0~;öürídá¸S¡*!¶¯ß¢~€²‹ğNQ@¼9R"¨óÎ”™m§²£P«-:yÁ•`­íh`#_½rœG½õ×©æ$x/øÉåÌ‘ÈåÎP(×º¢ì;Ëòr®7a…T½>0'ÇzÆß<yRk¯d?ët—}4Å[ûƒ"
+i6õÔ€|
+©Äc@Ş˜f€½•Ë±$6Aøòïå£uIògOy+ĞniØdY¾Æ‡§7û'ÒI2Hî¯yñ½lKQzú¸Lª¸r„TƒQ§ßØ?ïŠÎeâcÆ|“FÒ˜‘Ãƒ°Ö2Sf)"Ww,bp½w,?:Ë²aØ³íD2*½ËÁ	†ÛÛ”‡<İNG_AÒÉ»–ó3Û@š)ÉÈ)yñµñ¥f½í‡Îc_)FÌŸët‡^©½İÇ•ö¯ÃzÛë½ğÜQ¼I4™q@j§=­AÓføQcSÙ’!ÜËÊÃ©¯ıÒÒ÷@R– ¢³¾,V­ ó$¯şlqÅ'”Qğ¡È{ÎB0‡ì/Y•ó.3H}&¢4‘ÿN9Ç]aÖ¯û2­¹é–‘(D€]´dì6O¤+”—İE§—J›HA0m#xÊÇ
+ª+#ÄsŠ¼|Û8¤"=£ìm\L›~şItó†?ÓÖ––Õı|·O3‰¥CáF<Ì;¹¶wÿxÛ»BPÜı.’|Î%p¢hOÂ‰.ùQÒ©ç®bÀHq‰ŒáŞ3¢ò©–­Å¦ vOM©ïÅPLA¦ü3í«}X…U}g™Gí¸lUõ¡ì9èÇ9Ks]XÁnU¢òmï¯ôe*{‹Br"UŸpÂË€¯oÒ5o=ÕÊ1ÃK$§¥éÅÄJ^+³…Ö))]öß?”ÑO¶ÁÑ¬IáÀ]÷ÓÍ„g3"¤7ÒµøiÜÄGaö¸“ù9R{6EòCZpÅ×”7d°Š/\ç™ˆR¢ë§:ÆÈ ¯ƒ„µ½×y-÷È6Î)Z9”mëÈñ^—{º<}àçsBÄcaj6ßÿ&X»ôn¨úç;#ìÙ Ôö¦:–¸!t1½#µÚOƒ‰VšWâÊ—ÚlQ­¡ÿç6ÉÂ'×§jÔÒZÍfGÏxşQÜ£?$_¾@ß>X½C/cİq+±Ì[ı
+Ú·G3/;ú2`–c»Êæ®ä3»ÕÌ·ùœ•É†é±ÅÙ;s»¥î·“–ƒpnêİO­¨ôú?ÀyòA‰‘Òpb)ü™íV|8«çi®ê9‡Ù'Ï““@ÔÁGÜÌ4¶ÙŒş†}¶Œİ–©WH`nWıšÍÙ •ÒÃ6Nñ[F$®ZêJÔZà^;*våwvipÔæ ĞQ&»ÃŒG0G,¾SÅIX¡ âŸú-Óû}½A
+-‰ÊÃ­ŒéQÁ˜GE-%]&P`³k÷¥Ô7…jÿ³¦ÍÇ]w$†“Ğv¶,YÙŞÍ–ô€¾Ïm†TDïaÇæ³Oæ‘Öú<ª-¤$©N&=´Üº‚/œö)ôµz’zÅá½4•^\Ÿ÷äÀ«…ğV= ­¾ëˆJµÓZİ¸Ëı'yø­¸S¤™P´*xB¢0¬­‰S­¨#°` @àOÄäÎÄÆ 'V3\·/›{_:!*îËCÊ6}=å¼¥•€d!/VÊ<®É)QØÀ3GğâÓ)Í^ ²?¸zÓwW¿A¹‚hä7Å€†ËT`ìXÇ€ùƒ"Í4x‘RÙÔÚ+—g=/ÈŞ@c³MBø*ë«º)Ï¶T‡ñ':+¤æ@üRW6û,Lîs„`m/dƒ–6êÌ{5‡óBÔ'ø)à ù=»7ú?xûÖ®Vô³iƒÃüC¢´É””}„‰z=ñ/Ÿ¬ê
+^SKß¦ˆ‚÷+SÇÛ6ìã1•†£>E„GGØ>şF!kğnMWš9üØø]•İèšnÉ Ñd»fÒq’LT£ëó ı+l«Öş$ws©ÖqùSˆ×¡O¢&	ÈjnÓüP‡¿G+Î¹x~WÏOÑôÂ}Ù8òXÏ1s“â-Ş@Š^g³m(¶ƒ°hëTt^—oÈEƒv4?Ñˆ 9ëêó:Ä»÷lôØäšş'šËå~	uµÇ6¢JsİQèg t‘EïÀ¶)¥ÂÂ5º…Rfä¶bÕ“P aN¨ã4ë±‘kˆ6DlÂ;a Í\ˆ È&Rd•xª¬g%’^Ö"›İÍıc	š]Í³f ‘"@sÄŒË É‹Çz‘oşÇ=ÿü™}0gs°i¨PÙ°U\V·sH,§®_„Ñ¶BêQ± ÓD?¡;³2•ùÄâúÚ¤ÉŠDõ­AüCVótÏT¾c³CõØùì»jqD 9ÂA“Ş”[¿…™NÅôÂ'½mãÿ5ê{l‹*¶ì–<(LÒg²èXŒ%AmŒioi`Œ:e”ıÄ¯oIĞ£’j7w–2ñl-#Š›‰NeU;gÂÂrá7çoêôuäfP&ˆªÓ¬¢™¬R‰ÂyÔÜH´)j´í$”ùä}SyñL–5Ua÷œÊa»ÈìáYZ@´b811Ï¨ú
+°.~hu¼!ì¾İ‘¤x·NpñØMîª,'>tM7©‹Á•3k2è–úÎqG«‡È>‰abJ±„ŠÃr7§¦¢úÇÙşê9Àµu_= ÿŸ×äÏ<Ş‰Ó¢<äG³Ã†HéèvéÀ³D¥R%Áî"¬‚åœG€°–ğ«æC1i¦°ebD5{ÓJ]{Nì*&C­l§­òÄ«ÙíUzME3Lfµ­Í¤_/éÖ†¼™a¶…Ñ<fŞFufÔÍÜ…€I‰p¤)po 2…ÂÚıŠÛëp‹ám´¢¯ÚÍÁ|N@ßñÄ¥7ÅŞåñ®{VzÑÙ·ÁÉ2è‰Ì-Dzˆej©7÷ÇÊÍq]•3´ç]jG`ûÜt‚ª É¢ø¥#ÛãÂu\ºÑÁ•Ì·KkGb”„D[ÄŞ¢æÄß•à”¿>EÌâIÄxù­Éì9£w‰›@ ƒz;"åãj>Ù·\ûşBĞ›ĞÒ
+A¼ùa&7’²JÙ&w0Ü~vp
+ mö'¾ë[ÔÑuâcCXŸg0™sÉlàßTÛ*8µƒé)š-H/Ç õ<JI,¢9n¬ë|¾€Í™9ÏÍÆºtgãK›ˆZ.K£Ú=J’³¾ %pr­ä ¨Ü–[‡v*rÅ£»óºÓ?ôïºéÁ!²Ğáºki Oœ¯ù%ÿ§ÕjùÉj¤i†JuÈºˆà ºf¤»º÷dÕ’h³¸#>|ÉÕoU~İæ‘DkeR™5E$¼Iõ=T©=sÛ«ZL|&Î4y›¯ØcÁi>Y”i;xÆ`§™>SÊ"÷¦ö»Ê Ã¶Ùé7IÌ©ÿºâœ
+æ¦rÕG…Zvo´N /®_B¸êxĞ'÷ìgÀ	m#a©§uW7¹B^% ×”a…¸GÜ?å2J9;A_ùn&46Uæ/Fö³Ñš±7Â¹(b/¹ŸÈ›vÜ QıÜ²ŸÚ3†$­ZsH‡x[~øn@PşYñH¹o=ŸòFo¥úk:l›í¹±jLŒOé|ºL.CÏOô#Î¡E$€»ï-1KşºjaÄÄ0IvfÒ7ºgtÚÅnØô•ûÖ -²OÏ ÌõÑ‰vq=ÖÛ÷pÓ7æö›4Ÿ@\ÁH©{»­”Ò&¯(ğT5%>´ƒò¬bR whh>¦ñéeaĞ<Frrş¨ß\ÊÌøñM6ğÈz5B{œÃišÉ±€AG
+§>	ùïÙy“”íGÖZ8N„œ¶ŠÚ4ÀÏ“ÀğŞ •û=…Ñ¬ÓVq|Ğ¾F4by©šë.ÕbÅ§ŸÂ	ùî˜.!sä£ÿÚGĞÜª6ÁÛ2Reá'ßµ1_J9p“û˜f©kö™>Çœ¸³(Ğt‹¶®×İ”–j™¥l™_@}™? Ñ¡íojwÙ’œ› +pø÷GŠG¥åô_ïhŒòÁjEn,‘0€~ìeİÔä³º…jZ|&ö]If©ì[»‹ÿ1Õ Ä5±‰(şœ!õ*BaBZ¥‡RÁÌÔ¹t•	"Å…Àá ĞõNUŸRÙ?X“èaQ¿!&aYScP
+Áic™—Ç—Å°XåÅ”ÃAqáã9G+³ûM3D?>˜P™§`º¿ıõ%qâÁò”öé¸ñ8¿gÍ,Q ~K¿ß‘6·’-¡'›ççôW²ºè* ³ë±%ğP“cŸÙô½3&ˆÊÕı£‹Ù	÷µLí:QÄ=]íŒ7qıÕ£<*\iÊÉ‘Gr`5’HÑĞ4Çj”]@¶½cJçµ\œ£<"f>ÚQƒ5`ŸÅğÏ’êĞ†Ã{xB½À¯eøËï@ÌU„ñ£“ÆîL[—¶Â²¸œò•~TS•ª‹ĞùQƒ-ÔlX"ó‘Ôo¼V­ıŞc¡gº³ºBÎ,µ7hJÑËŒlbD<ùDÌ+§¥Wø?Vå7»û«:®Ó¢N°SÍLƒŒCÔÃL¨ëÃ5îı¨èÒ³n›"GR,4
+¤3"ÕÂ”5«gzƒö_ûCA—¶ÏËêŸHæ6€Vûê¡:³ÖğÖJ<}¢Wæ²;+ú+èÜwêøm¨ıD‘æècÕÈ²Â¯´–.W¨âM€'Í™†É	š`™u }=Ø î4QÜÚV¹o=Ÿ{¾t
+õú”å™2áQ$°ÑøhïmÎ“Ÿ3K H	ŒÜ^ù)Ñ‰$;¨ú~­í;ärêe¥_´'¿Cîƒ 9áA XK4Ğâ¦œxqÌ|Šwª–¬êXXæ —JëbÄ|Iò†ãœä²u{vŸQL¢‰™ÚI¹Ìıwš¡Îá6ß„QQ%§„â¸k×ÏßU+å?£Oî¦T]ìI.uÄ×Jã/Œ_³£Kè,…†‚®Á"	ç@#¹Ğğ‡¥Z¾¹á9svY­[¯¿äV"'˜±ˆ~ÃQ?4Ô«´|}$˜ı•²}Ğöòúš|ì„æöZ¦ËıRáÅ°ÖïŠM±IúŒŒ¦ìZm>Òf÷Íû«rİ:´Q?k6”‰bå;ÅìğîğùØß ôöcX¾)D&Ç§Æš¯(Qëõò >¢@]«ºÆí»9e‰Írx£h…W1÷Ÿ¢€œ(ùè@Õ‘;Ştù¥Ş^ä’%vßJeO¼KÂ® 3Æhg° Û¸-ÿ9•äMèmÅÍEÒoD6¶ˆI	dê)çÍñ0xÂ­`(¸4	A¤Ã‰–QÕ†=Ê²YÚÊ"Êoi¤I?üiYpBE2T"±´¿"‚˜‹µÇE</ÔñËi¨Æ£
+84í—Š
+‘h´èÌŸëEg»Èö*eÑ¢'
+n²kEm
+”,óMÇU'+õ‹<¢!ºÑ=Mæ¸şùèSÒ²œ|ÿ’ÙoWòs'_ÙLÇ™-Æ*É P¤ˆ@û¬“;«ôxËš+Ô%‹1ÆY.AqòHs®ÄçË¸d¡‰ŞëXİŒ$*L^ĞöefÚsğd·şB7‘•2Û“o)ëÜ%j~¨€c$Û'IrDB–ÅØº’%0iË«2üI‚~+™«Œ¬‰^™öwµ’ŞÁ£ò(¸èĞ€¤
+Â¢ŸÕtWÅÇPº%™µ.ªY¿ZÙ;ºjcpÁgUX3D+†ÜÀƒMÈ˜ÛU\½«¹ş#üÈ¸ª"PÛ„Èğ;¨±‡Ô+Áù¶ó€áŒİ(éGÚ­AÇÏ/ía¡4[ã40ZG†ï¸p‚<¼ƒ˜ÇR©_·²Ã­î›³‡TÓb–e5•ho¦Û†v:×HWH·ÉÕ€73ÍÀ hsU×Ó©¾²/¦ôù9i£"·Âˆ*„QRÜ$´ áÍŞ¬ÛJ`CF¥P®dÄ³g‘‘\ˆÑr›·Ê»êIM¿˜ú÷¼£ıÄŸD(ÎwÈ±;lKüª{kV$$¢¥“Æ2Òa5`ÌıáİFL;¢lÈYîM6Ä8‡$.m(œî„~Õ2;/™¸±g8˜ˆ3a óâ‰a¥Eô&ª"ÃŸæÛ'…ı1Ú9Mô&VUÓ Ä~ĞNÙo×ıJÕ[À©ÅèK‡uëU_°b»ô?J‰(F½ûğKi#® ğšÑaıî=l?³E‘/®©İc©»aá9‰Ú»‡ÚÍ.–ğŸÉÛ6N¶<Es¡b»ï—¢w®~Zù½:-¥Ãè¹}¯f˜pCDöµs:t‹¼_I ¶í4ƒ°jÂH …x«sÉ$LêÜµ[ğÇ·G×ìÚ£*îAhÒÖ {¨fÊ“¹,¿X¶™@§ûT—$ƒÕÀêÁ:ª&ˆÃË0„ç—é.7¬÷>q^²"É¶Låv=‹~üÀ‰ŸqŞíÖ'[ièƒ{Œ°}ˆĞivÖVg#P‡è(„Šøy²İ“#÷†ã:Ö÷pÆL¶ªG«²^õ¼Ïí_,ß£o¤º»ÎkM*ğ°6Fvôçïõr&¾Ë-êfÜ‰}+J7
+ ß‘»½wZÄ&õÔ”lŞvØOì
+\ÄÕèÂé…1plOûõå9Ùã4œkĞno|š»†š¿1Ù¿ )\¥.L¸¾ØTà£ã§D/‡îÖ»€ÏG™§4dÉhE”Vîf»`*œÿ×Àºàgá˜~´¨<º©ƒcÒFPKŠ›ÈıçgéV;ä((
+;˜4)íUÔæş„Ÿ,»¤ÆüX;2;zLBlÓ”ŸÕö™G‚¡@dÍ³Ÿ2 Ziæ)P	K»+*øıÁè°ó=<†sq3:SÜ£éæ)\Cä‡ÚÉ}x05³
+§¿W 6”8¸5+Â¼áø¥İ`Z–<¡ÖB›ÀnÉL²k'ı}±.K-ˆIÛ½)CZñ”fŠŸ®6@½”MÌÓºä»êéËgø"ña‰IÖÀ„§Oâå#Ë{èJ9XjÛ½|ò…Ô<FdÆfÆ:(tã%ª¢ç¯Ö1Pé~šDV7ÆEÓ:öEìeì9!¬§œ;.S’q# ı¦øoeOëúQ;Èe—ÿeÉ¤BbôìOÁUìÖsù'òÄ%Õuêçel<Eb-9 x‹€ÚLøcy<¨p«{ÈÅMìBEV!ä¥ıe,_•àÂXº’ü_ ˆg¤õsObh•Gîy]s¨ZE¬ug½qÆÙ³Ç/èü€Úº·åµ)Ñ—äU,´Y0`ñ·6ÏÇ©.t³÷J4K–D„Ğòe /™jÒï±³Á	O9Y¬–ÃT…â,ÍÕÀ‚ŒŒgØq?¿vêªÁ¶Fø}3m¢Lß0Œ{<Q|ÿK	Ai¶7x€+Ë$CRÚíÈÌ¼8xéÓíœ+Ce6m:Z…deÏ°*ô [•¢hm<F™ªÂ‹ÆEğLÃÄ°şYãZE‘#¿Åûml™a½•LL«ë¢”	?*>ş¤n9ÎRäÉavC¶ ]¡]Ÿ)atÏZ¶rôx¹¥]eœèjE-h¼…êLåŒH‰ÛzÔ\5´Î)KZ¼C‰bH^Ph6R¿r€òK'Bò=İG·€å¡zö% Ñ]F¢¾7¤QLüûf)2ìL­æÿxM#½ùéî Iy«¯·zL‘™æ|gê“í9ù \‹R7€ÿà#tâÆY+Ì3xD>cû¦‘Äik	çÛG©ÌN–â-ˆº6¬Fû­ÖP­åÚÁ„‡é–¸xW2¨’jZÕïDÜïæÀø'6qÂ¯Ò=™êWJşÜ'ü¨§¢À·+¤¬5É8 |Ó†¦iÙ‰SÉÃÁùá{ZÙcFp2Œ”›‡/ò”6äö€¥ ¨dÜÅ1²¡î×hm)q E%ÒÀ¡¯(©"V<:oÇlrÔfP®nÆH]?¥V&mâ¥r:~Şs;“‡'Öüâî|×#–À,ÂñÔ4cgJi¼ïÀ`ÕÃ´dğâôÖÆ^/wÀ×^;sïÜ/à«Ábø¸İçÁ+˜3·'š6±@8“!|>7Ä´Ø¸}2½M{Ù©Ö85,ë¿„„PWT
+ßã9vQŞ8 àâZòWÎŠTg]À\ÉùõáÒ›…ÃúrfÁ(\D‹tG¢Ï&dí¤¿æ²ëá7°‹:¦ík­fm tğ“ppPJÕ­ª¨—Ó€Xò"½'†Ò£å?Má‰0«ÀhY•Üãë@®&¬‹îx¢Lf£Ş¨2[NÃ®?Ş–lHÓ5¿s5|‘"?Í..¨‘’î<R¨?Ltú¿ùºœ?;—q&è¹3¿ª§Ôf£¼:E“{à0–[÷¡JÍÏô¿v6ÙxúWÑä¬±ˆX:ô²¦‡›Û¤KÑIÁtŒ´ó£Íñ”yÄˆã•	µ%k•ÃHUxz'ñú"@ÈÖà$N“<ÑÚT¾!'«"êÁìlúe<>É«?ç=Å€„QÚCğ]•YÍœD9QqmBŸõ.·÷j+)–_ş¼H—ß«æ|1À^ªåcd€BAºÏt5ÄgŠÌÊ ğF®Œw‰ùlì-ôMd_ÔÄ˜ë°ÜSÈ%i™ş¦ç1=“c|6£&¢<ihX ]^Ğµ†ôÆ¬Æ½]ÁX`\9Ê%uwÜå  :oÊ‹%e­ŸÃbÄ‘Ö˜2Ï~­³“q(ÂCŠ®‘¤"i6“=:ëS«,¿K{¶m7I¤uO;„,µM!Éëézì2éÍÙØ÷4ÅSu§™xèä;í{üiÌ[oZÙÈa-—vÆ…oc†ú¯Ù—Ì•
+ºÄ÷µ$Üï´%>×·n.8ı¶)Õ›w=±üaYÃE_ó€¢â•Pd¨ u…¥’_{Ä/Ê6ä÷Çƒ‚½Ú#ÙïŞ¶„`°Ñ J¯²­K¿
+:tœ‚k/uÂš‰¨Õä‰…–“>ËåŠ½ğÛ,6N¾y
+.ú!²aÕY!5w'õ2eO_÷í¡^á•íĞÍ„ÖW=;„o«6ˆœ;«mKEÔ¨›cÜĞÆ4½î¼…/YOBëæˆfª„|Æ¶cL;vq›Tà}Îøx®Ì·˜İ ‰È/é 8z§c#6ívMYše~7„ˆËq
+ÛÄ±àäÓ ¤C#=«íò¬;?ÊÂ˜E¡ÁUñXdòeï4	Æ€F¿Se’ÕÎÜÇ|U@¤¡L„¸C¥aOL%3+¨`ÛoúîE*èèºDÊUˆP»©îÈ\c.Ü2±V¿¢ ¡J8™·„KNŠEˆ=×­Öü~¶F¯e‚Â×İ\… å$šã®¥•Â×X-<|M·–³sèÃ·FÎÔB¥ ØÀäW2-ìD‚ÜæÈ®ê2R)6€©äº`ùÇiJ¼½¶
+cfÎc9# |ñKú€¤%‹Äç¿óvŸ1Š6—‘âö Û‹¦ÁÈšlÆÈN•†ÖCY˜9ëe@KT’)[ŸÑŒÍ‚;úLÑ0Ìñ49é>_!Ú gşuò—%Cb‘ha|Ö",lì›ºh¼iş†(ï³°§Öm6·‹Šµùh¨ƒoƒëe¸ªöF«ï–@Àh{ftháZ’r®e]”×{Õtn²—ÈH“©ğ‘¦9ñšá‹!^6&	Ûñp2	‘àé£ê\œXµåqj³%Ë¨=ÜŒ°—¡{U÷—ÂbCo3®Jw‡^Ç¸…û¡oV¿.c”€Oh²¤m`İœÍ@YfşbóÛA~D\é²“N©7YœùólHn‡Štˆ>0Ì$oet,/¾(÷u
+ôÖâ©Õ¶c´¹FÈß@ê‰ôÅHÀØş+×ö_»DüÃµ	^ä2¬LÌRXW÷İ±Úôp	ÜìdJpÀSşÔ\ÑÈª_å™£™ŠydSiC¦YM7cÇn‰ó#¼ç¼ŒU¨€^4Àb«MÌbã;#@¦b~èJKİ„5¥Ê—kø‹.í#HÉQşç6ÂVQ•€(Šªª—G™ú_üĞÈ C´îéMÆ2}$¢kŸ5©¤XİñÅp¡…|±÷&«QPz\WÆ&)‰jñCëlkpÉÛ?T~­~ğ=+œäÚŒQY/ÉyJT`ı”œg3Hb$MøŞ ¶-€ô%DqEÂûÓ‰cË˜­æ5º:H?¤[x~ê€_[>ŒJÊ$ ÒÔ~`dvò£=H³ZMrâ	I>ùK[{É˜«ÿ»…—ü…Lk˜Ç#ê5lÃ+]ÙUà^"B	ãg¯Ò©vMòó?ıƒµœ¼GT¸Ó¹
+»ËY¸È<ÅÍûë,Ö_ÁÛ"1î¸·@"BÁ.Şq?>#t·N ´yvïúøÂoÏÑ¼Æè1¦ãÊş›y©U÷D!ë}¥&µ[vûA®‰$|¸•Ü)h]Îlésì÷¿•.Ë´È4Êyµ_Àë|ãn*ªRAÀeu´ N¡\ Ğ´{uÁ/+É<î0z”8Œ‚…Æåê×ouV·ö:Õ }ĞjÒèñÔ)Ğö9?O.ŸÍòå±µPôÅ—\ë=÷ñÁ÷,ªIµ’ÙzkU¹üÖnëYVu[¯´ñW“¶u“iĞ›G£ù
+¯ÑÃ+ÿôwô¼˜%ÖéUK˜néÀùæÜïÓGS8ñ¼4RLì"zæÓ{d—(Z×ì¶›&¥#b¸êš–¾pPU° :ìniµ\³@FFH¨–Ó!hÇ\­ŸÕ1kéeSû:VùĞVü[Ä¶˜)°àÍè{]"u.ú}óæ˜Ğ_d´ç:ö|D•ÖâÊÂÇ#W5Ï‡5&mc.Ë.q}Ú¶çBÒàUwzÀGôV!7~şFj1ÛY:Aú|@	vwñÙaŒ·ä©¨sæŞC°
+pLøy*>^bÆÿÍH£§^­9ÚŠ˜Ñ¥CèÊ±Ì^}"‘ú´şp>»·8™ªí"Ï\ı(r÷,…Pø-S¨Ô}Šö#›kV(˜ëSÎ¶±z•:3”ı hb…e-•K.hé”ú%ìêyaC·“ëã!qºH(\¾´Î½ytMÿME“&[bSïä6å7ıÅ„ SvbaÛÜß‘u•š¯;†‡«Ú!m¬š m¥ê¼Øº%?#ù¤ê†Ü¨qÈîÅƒÜu°}÷s*2ëzS.µ”ù3ÆùÆX¬&ÚÏ›'¯@İ³(ıëV×ğü YÕşµÉrYE·‘¡ø]‡{Í0?'i<²!¥S›ƒÔ	¶J{â…áãº/ù.xÂ»ÙY6=êDHÄ|{n«ÄUlŸÏIèéôJJÜE%¸Ğ}ÛÄ­Êê÷[¤el­‡Ï÷ñkà·ÕéséAEhÉRüX`RŠ^ãB€šƒƒ:d-R*¸;˜9İ0/µu’åîJö…4¡…ô¬btl°6ÔËÉ«\…`"c¤Y®dG©í¹¹xZ·:ğÁÉ¸TiJ–*qÓÈŞ-7?ò}íCãØR÷»{
+„È´Sâùåû)3\]Œ2‚HA½#OÖÉºìI%û­§ÒĞaÑJæqúó—¤#ğáŒ+‹‚D«nsÎ(0vÙG(%Â„V‰¨«âûDù@zf÷ç’­6äŠáìı¸:#C¬€µ&Æ¦Í§ü¯¡À\ßaw~Ø˜Unıiql•ÖĞnN>wÏjcê\tZÓ%Ñ‹†2«³O"	Â)êÇï|Üå×KÜp*¨=ï|~Ã”ú"Ú×Ã);¶ÅœÓ°'*ç¼§I§Ù%³ğÆ­5ŸUx÷¤!ÃŒØ‚öfqŒÔ˜Q’i}KJÃÜš[Ù,Ø ERGäÔ°†÷ÈnóeÏ†OæÌµ»/(©;çò•ÃÅ ­YŒ§¨SDN¬Ú8iYl¸–oò_ÂŸ¥œ*¼‚¡çİù]€€AYŞˆşÚqpTR¿4U¶È).}İgğ(ÊøZò/íKÙ»íQıX‰®Q†Š’Ô2¤!7,ß'=a-Áí¨Y­Kó/ó§©|pD.ÚS¸ãiô	8dw±û/¦í
+nC»ŞLUÇ“? ”†ü‘M|·‰>§è€Ìõ^ìÛwAº*ÅIò­HÈz‹g·Ğm†si\;Š¨î•
+ôAM@ŞçxÌPÁn~Û–Ø£Ší0X~Séo\õ¸i\È€Óïû±bqoV RVYI\n©ŠLŠ=\£·ãJ|ğÙûN¦¾ÁåÄ1>Ú°¨éfœGÙ…µÀµC8¶gËÇöîÂFiç€-PŞfûLîC
+İ[×O)¯Ÿ30	²ÍÈñ:Ü0ÿ°gV4z°¹fK/VÏ‡<·  
+§oOù:´XŞ†rå‹nèÆŒë1ËcWVûÊg0@=cò7•³öŠĞx£umä°wî±k“{²ÇÕ^§ú¯Ğ´ŸCÆex´s¨ğÍITs²„(Ø³¦™\Ì$ÈÆ’Â¡Ñ”{„Q €Äœ˜SÕG3AÑCßÖîe²óøÊ¢¿m×O»/4¶{?éü­é†ñ?Óççn•Ú¡i™5Œ®-\ŞİmŸ‚›î”´5¯ùVàââæÚ	X^â¥[õ¥C»ŒY¾@ü‘Åö÷9@«	Á–?«}bÄ—+*í2Â	uSWTHƒ	úÔÇÎ\œF[?­æëËc1ô¾¬ƒzrXÓ‡İrãåeös4”•_®ƒô GÈ$ˆti2ÊGp<»Sè¬4mNMüĞ|zPï‘ö…sn’´ VãĞq{@‹÷&Ñ='z¿ÒãÍ%[İ¦I	ôc?‹Eaäz×šw¶V["Ü7á\ë`« Î%J ~.Ê¬<Õ&¼ş1äW¡pçl—ŞµUäïÙ;åX¹]…²}%%Ôrc|t_‰W“+ãu]şqc¦2Õy4û×Åd×Ûä^íë¸–ˆöşŸ>e-g4~¯`@àâl2˜ *ÈòñãŞQÿŸÍ_X+ s¶x¦r¤÷IÛoù	1w»Ğ†é~u~”pöe·t‹¡ÛX2Òb2W,”hÃmuĞ(\á FozPè™M;©É´õİÍf·.2İçyÀu·ãÚ‹kïQ²«Mş:&gR¼9·…Áäú¹Õ¥•<[õ_œlNæïå].•HF	º}T¶]áÆÀÌ0bÖòPU¹ú«à£—€fÅÀóôz]=u£dÜ¦Å‡è<
+wÖ2	vqÈ	$¢½D¶õÕ2ZcŞ_ JC£«ßf<ëé¦Uì˜šêÊìt,•Í ù;¨Ò{} üÂ³ÇË…éØnş6…\·¦ø½·˜3Èİî~Qıİ¥C{ÇÈ¬OÅBÿù²„Ü¦İš«‰lô²W
+g	gVºRÔ0vÈ‘ÊÀÖK,T$ëŠ¢ÁË&ü0xó)·Va‰ ˆ±ÏE¨åM®MôÔšWaífuiC­Wg°m©kçªÆş·¬W)Ğçù….	«Cl¯ÿôç(¤ñÍN­ñ/•èát>>îc’ĞJ]ö9áºÃTjchJ:o7‹«¨¢ò´Qå‰ŞT?ó°¨ÀN/6ÃFÍë£5¨?ü–ngLzOÖ}ß
+f¦ö¾)z*ö9!•Š^T¿‰ä0Y'ËìTãT~z\ü™¼ì¥½ç[fõŠÀØ?˜üFY´%	é—îèV•\trˆ÷ÇBWÛË4²ÎœJyÚ8wİò®	Ñ+ùÒä:‰¯‹
+5_ŞäB÷$À¼¨·¼ru¹Ò.áøxfCh†¢¾…Šîõx˜˜e¨o3B$Ûä0˜¤~×è:Ô6(Âà:	ÙsF[k•Pb©¿@¯ì,ˆ!F¿6Öñåpa8®j\Ä(®HõVÓ¯¹êìŠ-hÜ¢Wıv½-¡fÍXƒRÜa¹ù_,ûE©L¨pg©$Ï%&šãuåàE‡•GÔ:Şúäê×»ïãØM7ÑoİLZ3äÒ·za’#Øgä_:§0`……âêân"VÃMq,ÀÑñŒqå&&{4÷G ŸÚÇ³Øê|\ÛÃ ˜ücd¤: ³	©NİTdJåf…•
+SÃ;µ›‘¦QäÜPó ¦F¿£ª€±ú}`ZLÇ×_Öp™Pìş¦?xºÁµÒÁY»@Í"Í‚hş}Ü(Ü·ù:%m°uõ0œ3	dxÁğdBËˆïúº©÷ÎüYPÅL¢™hèXáráv³[&.-œ†¿NíÊÎZ˜OH˜¼ˆªJÅ 
+„–xôæéêJæ…‹w:ãd¤E"gúíAJÑ‚©ÅLlr¥åcy‚›oNr”ûƒŒ²÷}vkâ;ÚÁ¡á¸ŞZËûç÷¦Çùô¶¦•'Hjy¶aÈf ¸EZWÿªiÿ%Y{¢^c£ÎæNlº£d®bgU­»§«Ü­!Ÿä‚ÃÀÊ§1lfıĞºÈ0À½pÛˆdH~¥ãÇ‘Íª¬!;#öcwnV_å+pk4ŸpÍÛ¡à:SÌÖ‘ßG_S”_1îÎX¤á†fÒçzç*vRØ+A4h"ØÑe°º@eÀSÕßÜ9“õPXdLıªiU:B1ØØ$jÕ	ÅTs`ZùıŞ§Ü–%ÁÉ¸…ÕiÚáÔ­ñM)ıƒ XFWˆßÜ“AhÓCHÀ˜%?á1‚ÿîr‹â©
+D¦}€NË?„H©€Ûd8•ˆpÑîd	Ù9RX1è'ıçmFŞ8ø¨fyÒz7úÏhï½' )ÚM2h)K]½4é²ä·Núœ°è‹òøõl‹r¢qb-QÀ¦–sì)Â½büA—¹ªë¶{1ÄâŠ
+juı©m§¸˜¾\%*àH€c¹ìÎºÃHtÓZˆ4oïÄÒö¡æ§î…É¥-"¾…‡Û¨lJÔVÌÔêxõÜ7m7l;K®_so€Şù`vÁ"¤+oŠX¿§hNÓ–†µö_!ËÍúk™æ%€±öHÉV­‰Í[
+3ÚJ*“ÚîUÕ`ïâpÜ«ÅóÌ+gùìÖÓ¨‹–Ã™ÅEJ”nâ¡öÇa	5FÛ¨ÙZWÉ
+Êàz0ÍwÄ€î0¯4ÕMF*%îwm’\ØHWuãÄ>€CÒÇ
+ŠÇ¬](lÂ¶v‹åÃæÑÇWGWx©Ó É†t‘Ä¢Á…¿~€ş‰%¬b´@Ÿåê-%jh¦¡ÇÕ:“„Øm¿ŒÊc=yxëøg>‡ôÛ£Éb;8hş`ø–ˆúG‘ÿ¨TkU½3ófìùY­/¸‚U-‹	Á¤x¨6€yôïD®…º}ma•oà~MòJ6´‚õÃk¥a&ÈßK>Â#`ˆVÈéø!üû:Ã{äÔŞº±AÛ£:‘ım™àœäG¤E"uó­lŒ´bx\Áš²¹~µM“`4Œ+Nq2¼Íû¥ç5úfêœ~Pj‹°úïµ2¹wİÀá“şD\†±U?Ä'Ó Å€§kœnW‹Ü	Pğ¥ŸÀ³’±»üO”ªç­†£2Xù¤i{gÕ+X©ò”Rëˆ½kÕæÎEÍø†ùyÓø	¦¹YzÕ8"“Ãè£U¬}!¤#ùûc™ E/«ÙöA8eÖ =Ğó4û?xû#¶buõ,å°{<—~§…ÃşÉ.ˆ¥2²„æ*ö§1R¶M5<^Ğİ],«õ„	şœ¯†Ñ&¼›¶öÅø©ÙcÔÏ,úÕ‚ï]Â,Ş¤ØRÂ^ÃÂ|$B²TBR‡õp²€ı¾{#­Æí'¨5˜†>$µâ¯ğSŠÆtà`ê–ş@Ç> FÈ¶²t÷Å{ú—\g¢Ä‡³•d"JÖ>G í[v(8ß¬<«”êäâN»å˜™	¥"ğï<Ñ>F©Ë,Zâ©ÊÎa	ÆÏ¤UÂ[K¾àî“ÊÂLv[RZˆîÎÛ¹Ó…1ÎeêÒFİ!µ—Ñî ñ¬œ_¯–zÂf,æÍË¶¾øµ×Q¾£!+n·
+pŸ®:)Z¼Ê Y/ãuÆ®Œjà7ŠİĞ‰‰ïyy&B\^ğáßï‡ÛLÏ2‚Vîeñ<XB#›QÇÇÎbÃK7al[ÛÈ×bô‘ ƒ`ÆÃnÀˆÏÃ9aåÿC.1ÔNÌx,l[\Û¦/Œ<"ãÑ”0<™B×n$Ä.Lø7{ÃLÅ»¼²âöSÊûÇd•°±Ï{)aÎ´Lh·½#õ}{³Ïü4aNßb\5†€¤o`‹W\‘øÈ‹.EdSÜ¾bÛ/µãa1êt¯E±8EDù ¾<;Ü»©)´È³¾œ,y—„µTp ÷\ú°Œ‚¼%7Nç/&nõœ•4Ô\±œi|èOq’¯€vi»{R6Ô˜Y‚uçÕı³3Eg† —vRâÔ[u%ñFL*3ñf«Ë±ÅÏşğŸÔw]áÇ5ÉòbÒrùÌ£}QìĞêÁ±ÿ‘çb?NÄÍ^Ğ!Ğ›cÃ4J
+aÃĞq'ÆkMŞ£ãÎî*Rt³³„öˆ0Ç İÄ/ÅF(î!‡ĞÄ)I#U§S1«™zª•ótş‚İb€G¬ãÍË Õ5&aDKå™;úÑ/MĞ­‚Hå·H6<LJ®¥İ½g2m—XÁª;×,ÉY*“E©SA6Q™É–7ù%&¯kgã¬,šUIç7Ìøt­|"|W£äş=ğ²±¥)zÃš"b³Á‹ÇÕW4äòUŸ¾á]­¶¡)Õm§Ï	q"'¯z¯‘úÇë6¶wn/‹j¡~É†ÒñulB)wï=ôcc‹¯àÅÎ¦÷Lœ-qW¡Bnÿo%I¹öì-ù¤
+Kÿï‡.ŒäğÊö¹ØÃÄv:z²<ÑPb-á„-B*àÉŞ¾	Ï‘*›"ĞÄÆ’íQÂŒÎ]İ;½*a-4N£İVãße­¬äB±Ş`ÉŸxi>nö¸æ±.}vğ\=œîÿ¨ ±¤gİjä¹Yû™ş<·bq,’¿—pÔ7ê1ØŞƒ»c	ş8Ú*]£ZB'FB åkíSªJ­#H·o
+ûƒ>
+5ï$,ıÀG¹&më¶¡‡ê¸UP¤Ëo=ší{ÓÅìØËV–íºü—nE“g…c%æ¹°…˜ô1îI»5!ığšAŠÆhvög¢ºL¦Æ'Uß©¼ùG<QuĞßVÿMç}7}Æ¶M¢3h†>;cEñIÔÏ¼
+·Èh'ã­ZİG%UÜ\ÇQZNK\‚zRvÚˆ¶İÿÖŞd­Yª/î|€LŠ‘(ÒLRf]«øÜÖ¿6ñ'»­G©‘ÑJA.Ÿ4Ã¨éKÿ­á#Å¢!ª_îg|Z‡UïòÎG²+Ê
+AJnÖWÛ–¼¿Tî—¬5XJINªõE¹<—VByd)Ù®Rª©VãÉ}‚ª“ƒ/gjíŸ×`¹$Õ'+_»C í°Ó–~›Öo§Ä!J‹Ò’]“q2Ñ/¥×ˆª,İ¯¯Ë—û½µÚµd8äfg‚À}RQşğ@øh÷2ãÄvÃHKhu¶œk ¶à¢·µ:ÊğÂßÒk•Ûx°™êÖÓµrÌáBeÙnˆ—àÙÜ(:Q…‡Ékøş´Epªì»OaÎy·ôû®â¯D<šz¾Ş”±7@¶Dt|é°7u[jüµ·‘,Ÿæ›Oé©NûP…Òy¨á”Ÿ­ïù,Qqc²ìF¨B×†WOé%0ÆWG÷Kñ„¢|q[Mòİş;~ã}"¼ÃGMŒÂïcøB1Ï©Ü8IzVk§7	‰^$wÚöq{c-˜—ã‰ƒè"ÄÎµf`–¼h+õ©Œ•!fĞ)”I97ËO³j2Ş„ñôCŠ8èMÿ¾cæ <İ‚Ç'£cTéœ;DÎÑ'¡Ïç[JçÒJ)Ÿ«AZ$»¼”s“©&ëÈÆÙÖYKÁía2èĞ»€¡ìî‰‰ÇO1;évEÔ‘şS$å Ü¿Ğ!òµDtY•rÕ Æ$C÷ˆÀ´€ˆY+ø¾Ï{I“R~,#+ïÍ¹úsHì9ïêºÍi'uŸ®ë“çXğa:&ñ6o\-u¾($Ğp êhpùâzK±«®/áL
+.;Nªv÷­«†N[3"¥k¬*ø²ps³,9ã^@“BVÍflU^ob,et`'a{tü„¤ãœÄø¾˜)–ÏÖÂÀ@q¶œc *5Rtû•Ç°L›1z¡p ®921¼ÒeÅ+|Ú®+ù²eË©*/u!˜€oclŸ8à¼l
+"¶ì“ m™ô7Ø¢9#Ò½òu¼>ør<usÀÜ Œ4RK‹?´·…¹U|sÇÈ‚û¯Ò†°R_l“g[/åË”…'kùiÍ	+Pÿ/›Dä>5¹Ş3
+	ÁvŞ<œ>i+¸¬
+ª‰Dñ¾Â»X88f
+j!¡%æóĞêA§´ÓŸÊ0è“]ksMê›¨…vöáèéMÊÿÎäJ¨"uÑvilHY@F{fé™†-ŒÀOŞD°Åh¢`2-Æd'¦1ĞAÌËî‚ ­7I3ÂTd<xv_§™…5-¯‡è=ÉıÀ¹vŠ_Æ¢ªÂÆ`5¦9±G³YÄ„èù=Ÿ”°ÃBçEğ½X¬00®¨ é3·bZ<UÆàşŒÊ.ŸaY#!ÚÕ{Bj¡ÂÏúœóËaª«è™ßl]zƒ7ëN¤õĞAÏyx:uâ‡7h¹D4ƒXÈg>›öõrÚ§-WJÅÅdï€æÜ,‚ë-;K*ì]Kìõ&ZFë<ÛCÌhZª¦¢h…f°Y?Ö¢à,BN»À9â‡`.Ô M°ƒ]€¥1Ù:&-ïïæİAyÆšôó{å|¨xÅ9£W)`#*4ÿ7µz[ocµLÑäi\®DÍ¦ÚÑÁª©ìG§“İ ,lÉÅh"'.QÎ%×:ˆÙhOÕ¨ZVDI<ü›Ë¦úìOàfq	™jØ±Sü±@ÅDp¢¦lÿ{-¤ÓJÅ@›şü ^=^Cäé¨ñ~ûĞşÒòèÑ÷‹Íºšu
+Zòtã	‰µ×%Ù¼÷‹Í5hUøÄ~-}S<awHãTJBœğìX’•²’æ•ÛÑ“±WºˆáOxbz<šREÇ{?=	OŸ°èy§LZøÖ1Ğ)¢	½%É†‹Œã&˜Ë Å.V¾»¯ÕÄÃÿf§¡G§p¨VXLñèçmàè²[İ¬±ñï´'‚·Ô]M+Èål
+ñ…b»q¢èËdU»&î,§Êäe†bÛÁªx)ÜÅÌ}$%·tkÛ7î¬¥ØµtĞ\ M>?Ñ>h£<Æm±ì	Ú´c"zíØĞ…
+L{­,”šãí¥ñ”P@Tñ¸'SŠşÍ/Üoó2gv9İ·JÆP¿ÁÅp¶eCMõë
+äd›Ş,²¦ûõ7İ:ip	h3ƒ®e$QØxúRNsLq@Ö)Àr „¶†.„İ,åõAs»íùĞ1*×l%N¨A„?ş{%gm†'Ç¤ı„å)üZÙk âz6ºÈ©I0ù¹óezTÇ}×Z$¤j UàÄ Óñ@€8¼oXßÌR°š1B+2¾\ØÃ¾¦‚ûT:‹~påUé	µ8¸ö˜ÖØ À¸xgÌKˆ|*„çrÄQK„oE>‡¨¿— É<Á …08uƒ¯l+†Ìí«ÖÊksT)„«¢ºMø’
+?n8êY–æ·ãÅ@™ÕEûWÑ ‰[Ë Ù÷ŸKB]İz Ã¨/±WŒm(.{«»,ü¥e»½¦Ê\Lš3†‘××é¢â§äèÇ‹ı;¬õ=npäé²°yşDmÈ~ÃOzÆcøTØ×´:3YC}w¼ãXèá]St)æM·ÁoåXºLö 6Å)mÓĞ÷ªo(“JøÓÓ¶] ‰··"óŒo!ß2"üèµi¹ü/êÁ°†ßÖ¡F¸À ÜNã)Å}ÂñWÇ;*ÛK'Î(5Ìø-†«õ)äm]$x³W3œBş‹\`hjmÆ6Öø?¦bGP1wà”× I¸¨°éwôBMºÈ›Èxg
+„pE"ç‰‚WÍ[¨/C—ÎÖ¸«œ}’‹!­ø™-z²àªhSÛ¹4-ûn²Ï"Ñı…4"±A”ü—œº‚°ßèÉE‡úíG>`›L÷’kâÔZø³¾ÿ “;$Yo€º ØtcX‹Îk×Ãl æ8Ç³üÇ‰0Å§/É ŒÔ¾v‹Í¬×Ã#´.ŞI)?>Dj¿R.@“Í‚z%+ÛıÀÖQ²Èå6–sH$Î‘¨K“	<._7Í¬_ÚKBíÍ±ÓSrÛšÇ¯'>õQ`Ãµ1ñZUˆ6r#¯`*‡Ì<´	Ö”èİ¨2y#Q.`@ˆs"¯qQ ¼"Û8*ŒÛ£uÍ©%WqaÊÜşk&æŒî^§%3-"€Uù—Åşï·E?"r|0æ,A¿Ìİ8Oú4Ëp/¥kZ¦cn J:Ğ·»ü·G ‘SYbÅ•P$xÙ¸ÂÒ©¹vE~D ’ÇeÇj‹ü_Ê#7ŸğÛ°Ô:ë´73—úÔ•8vX€ZV–Aqa‹ìj\óû*ÕqÂü¨ÛÎsj(EÀ£ü¾t•œÎP=lhvêö:™}9úÔı ©dÑWc`‘ME1U±¿EIª›ù	éìg‡ÚDËn¡Ntâcş¯(ße–Û	Ç@úcû”^xö5í©E1ãÂy¨BHUx¤¨4H9E¤~Pû)ÕIƒE
+yğN|kï¨tnÅ¼áL$¨²,g»Î‘Íä_ —äÏ·yÎ)6ëÚ…ª×RRèA+±4v¶—-¾M Ğs–1r]½¿¶1q'¹L|pòK¨ò¾³£…s_Ì?Ï…¶’1äéƒNŞíÑy-Ì|}[X‚±T–®~•Dë±˜ÀNÂa0¸‡H~i&z‘[X€aİÉX²ßp:xc+‰ßQ‰í.g»yòK¸zBËµ·<GÊğÚ$±¶¬â"‡¸ÛhyÅ/=éòóÂï)ÃÛÕgü†ÓNó1ÚJy<£=œgÖªì•¦„n¦«ˆĞ9=x?ÍåcVª‡û³%‰Èš`Vœ€…4ûæÓ‡ÇfÅ§}
+8ûgêÉ+Êó¬“N†à4?JÅäì{Sã}vÁ¬fGªl¼éîş»0’OR±Ëg6YyzObXÒÔİyè¤a«¯òÜ uÄÄ«.½ 9åÒéùWõ„œ¤Í¬ö¯î#“C9ÿö`)Q¨Û†¯˜RMt@gfp4tâs×›Òûlo@`îÄ£Ş‰:ç|â_lW€Ö×ÈŒ95ş¸gQ$"ûQ]¨¡A­2¢nlT<ùLâÖÒ6'@½şC¯oRd§Á] RvjèjÏğ!­~VÕ"øÎHÒ¥ñĞÚÆ¦«âƒ8_æ4ĞÊø—+Àe-MçpW…zwB²rL_!m¾°
+ÕîPQÆÂIsŒONìÁ{S&ŞónÿİC"sWg¾-·Ú”¶¥p—TkL
+A†5a½SzOô5í1r2)6vgçåÖÒ+‚¸-	ôKÔÔÜÏ±Š Úå6ô·ÙÄk®=ÌêRng×‹Apû¸_òTršÛF´w#{æ¿ÃR‰°ƒLÜÛüÆâ§éà1Ğ«2ªƒxAS“zXÓ×h‡ „¯Î>x8¶&`x[¸™÷hù„B½Q¶!Ìø‘§¥bäôp^¾†Ú¶è´ş"fÃt \½ØƒÂOÒ]•OVúìlM\K_‹”ò„MGåÅ[ À¼ğ©©hÈØhÛzF¿r µÖU3X#íä|à³w·/ƒóæ|¤¤0a›âÃceŠ6ª'ÕOqğ¨,w‰ĞHC}%"®B²õ7‚­ÊªRÁg„¡#ŸöBHİgU
+µ:yGˆÒ·{
+±	Äƒ|Ğ¯é6áÆmÂ¢†•9U)º½K\W©Ù$Í’}lF{ÂØ¶†ÁnšvÚ4´1† ƒ-ş¶¾¸²6r¨åScOF®0XØ«Hû ¨‚Ç;Mıà¦‰i[˜’üaôà Íø1EÄ½K¨Hg);l‡f£VşĞ1ØOÈQş®Ñì²³øÂ=©&~cÖ#'•ƒ6®séT1‚)À8_i9Ñ8â¯ì”ó‘
+Ò?ˆ csæa¿t<˜õıÃ^ùğÊ
+À…¬ˆs„dÿ™=—ë4†šNÚ~Üp§õAáÑóH t•$Îüï5\
+U•î‘áÔ¯F‘l1;ÊıR¹­ëäc6ëƒ†ü¯
+=yƒËÒü
+“0*àj3j%À(f{[cıË½#?¿KØíK0®Ò®Ì°ùÓ‰ğ<š–¦'â¤Ö,=’é#ÇdOæŸ4ææî¨¯•Ì¿$o¹µÒ\PĞl–‰=IbØbÀœs*}~İ¦åw¶Plûw'1133<:H£ºßß,7^£ÍÖ?Qk×|»Am_Q&îçòœ‰à¼û®îâ’.ô–¶üa«†Ø¥8SüCE5Şt =EK©²ù!ÏlQñõÖl¨N­DÑpö‘¾ó"%«ûìƒ ‡üä‚4å*~A­ì
+e0èE—1x\TÈE$„I£F³ ›7¿ï	|LŞlÏaq^H.l)Z+*öÓÂ3XcÉ4Ö'9ã÷`©­i:VÆñ«àº0/ŒŠªšƒ'ôlæXC^áJ£]DY)öÈw»{fd7£‰*†°¨ŒàË}/1¤'”	Õ•¸/ñjfq¯›üMé½İÜ2±u¢¸¡9p o“Í4Rw\_¹Órâ2Èd”º÷„ïŒWÍç~±ŸÌ}b‰èìä˜ß,;‚åÑ=¦TohÜ‚BÔ´€¿JÛue¯ñ,­¦³(NsK»}|YÉ/tùê…¦;=3•–DÛ)âË.GhÿGa=‹¼„ƒ‚hj?O¢üwÒÊt ÁÅdôì±ûÿ=7¾Ù9G":ArİÀãŸWX›5ù¨áXµ	)7Oø½õ<ÜAŠ½M²ĞÄúqp¬W~§<Ï¯`ş›‹ÚãÒ>œ½m²¼#¢‘*=1š3è³%‡¨ÿ'Ok
+ITê	²aÀİ¥®£œOß{póËcËx‘}ÁH—S¦b×6ê°ñİïä§Kv‡ßØ}õZxÛo§bÌÃŒ&ˆør{ñæúÙ†Fr³ŸE!4òª§$¸çq5ôõ¼s¶‘5äÆÃ7*äDh&§µ¾â»d¸­4;ş£‡—®š+	÷BÎÇ+cÌ©P÷«³zÎn@¿=n¤«“±±$‡7Ô üñšı6Àş’Åúˆ‡µ¯œ,ªÑ©ˆKÆÔ)šìä¹ y%Èâ£l\vò¥0q+‰Åê”2Ó»zBo •bM6ü7ÏMlôĞ´}ìö'Ò^ßk£ÛmÁFŒÅï/Á›®z¨›ö­F´FŠÛZ¢0~I«‚ĞÔ›ä
+Ü_1¤>YôÛßnU„ø£"ÒÍ\Bq#ReØ/_Ø­.·™™­Ö«2£6Qò§ş	”bÓÆ‚€\SÀ'T(6Ë‹Œ-s¸&¶
+tU£ ‹WfrI%â4³,	)¢şí›úSoÁ€oÅfu6¸#±ÅFdĞÛü(¯‘˜[æ¼/^İ$ #úcú$$ŞÑ»éÎ†Xâ[¹‚ş-ºv`ïªË×ÖõŸ‹*¡?¨t0S}UÍkyeĞÉ0ô%zÜôÍî¥ÊëŒTôp¦+±ÒùzÒ~	ÎİB­›õ'aWÂy $¿H'ÊD¥ã™65ğpWŸüĞ˜dšÒ¯‘Ç®û{¢g¿¬ÓèêYÌY_31}%;¸ï:o8,÷íSk\»g—4ÊàŠSÿ5kÊÔ®-¥`FQqòo‘²]Ÿd:6d¦]„ã&Š qŞ	òìïrí(‡füŠŒY‰›—3†-Àaúø¶ó< ğs™Gı^“À-CÉ«åÇÎãÌî+-L0leß5ßÔ|¶ ?ûÜŠîC$æ‘¢hÇ¯ƒƒQ4lÛÖQ¸×ş/‘lw'3M—Ñ:dš„¢únÙA¸W®x®¿›oz=˜)òÔÅÕ—ßêÿß4^ÉM×Rº¨ÊH}¢ršŠˆvÖ‡/_ƒ¤ú¤4 Ùs&5b+Ô6…•"ˆo™jA¥xÊ¨ûU82ù¨Ñ‹öüì^µ®N7&ß#òó_R?ÁÙ€ºëÛş†Î
+¤èsİµ™JÌ€lÃä,B)hùçRL†çÍÛp*"ê%S ÈôÁbÉìšK%Y¾KhÊlïUCò|µ¦J]#£-Âğ–Ö¥ƒËšyúII\IMRñŠDèeZŒ­ùf!k³óË­ŒZN+È0ë€_­¯²XÓTÇhÇ4 h‘‡Íi®§A‘¥×"è—¤B× Êm·»gm-cëëüÈäç?F²çÊ‡2óôì~ì3¯ø˜×&õ*°Ÿ‚ezyS´*ò1|ùÁ«e§~Æ)6‡4ö`5]rá’aÂ;]ô‘ºŠÜx„ãö¾Ø˜Ä¨7Ã|FÈ¢Í'Æ.¸ ¸ñË-x4·‰ƒvßöÅ×XÑ
+=%†ı“‹¥¬{çè„ÃñÓxõû÷¼Şyk°jŞÙ—æ2m Ş^jm`Hy“ÿË®õZL
+¸ÏÇ®á>˜@ò	¿åmåÌ’>¦¥>9wĞ“+›ûåbŒƒó³åó}àÙOÖ22µ£Öæˆ™¥p#¤GnWenq°¶ç¥Ëµ0Ğg|ÁùŞ=âéŠsAı˜Py}•e˜¡Œ»ó©S R4âîtU÷i¹°6À•S˜Q¶ŞVÕ)Fç¢4.˜:Â¶ïO4{F¿£*ŸyäË­z¬o&5Óò­¢–
+ú@Z-Ş0õTÅa¦gæUÇß¨2A€üa
+3¢<Ø^¨ÑÈ~øÉ
+|ê÷)F}[ª±2Æo€f-ªrá»›GÄÌH`®¢>EÇ¥'ú¬aù3€-½~÷Mú_8iN˜ğ¹-·÷‹1m¤"×rÎËvÚî’ŸN
+&ÍL{¡Ä©ù2¹«bÙ„TöS÷9›'g_€£Ğ|ı‰ëy€ŠİÚºä±(^Ã°†ö‰C½7½$†uï{À‚¬f97×“8)Ã…ò}¤ºJmÓ}nÂzŒFŠìo™´?úñ1º¦ñ`6i¾Ï™Ì•1ı¼·ÏÈ¿‚Mÿ<Ûx;aØ7±¤PÛ—U”şåÆ‚ÿ()Wcõwa§?½‰ri¼[Plµù]b“úÕİíxÎ
+ÿJçÜQg¸ŸºhnBeÍ‡!ÍîkäzÅW@˜|6ïº¡X@ 8b‹©qM3ºQãTh˜’™} $fYã£jü–‡>¢ƒsKJr»Ñ5–Á±&“Šç¶”ìÃËJÄo"ñâœé-€ :Z4…ÈÙ.ƒ[a¥j&–æNGi¨d}ù‡iÇGÜgå0ˆ‚€‡óD^±©] ø°ÅÔçÆ­(tVVßŠÆz,Ê Ó"j’ÁšYŒ‚J!éÇQİL§úJŠÍ”}òF¥¸ú'HcK/ĞÔt6bl•æÒ©A©wóAm„ÁB)Î9ÍªŸTºPÒ½9¶´tA;©©É™–ßÀUÖ5UPwêóĞÇÕ¸ù<Á):†’å°;×»x¬á-	\º0Î-Œ˜ÕÛªöÑKÓªj¿Æyå¿ÈWí}¸'Öó*’#p?ûª°¿°às}PÃ€Íÿ©y¶_å¾9t‹V¿¨›lcH`ÕâE°¤OÔåİ{“…AÅ|KLÆ¨şA¿ˆxˆ$M×pª‰SBïõ8—šCÖ+­ 3ûI¨õòíŸ3™Fé¼]¹ùáE=Ü:áİ/Ä[Qû|óy)_Îöşv©¼=øÓpêMG$vSÈß‰½Ä¾5öDN”O@J<ıS­½)3h–¨7ÿüŞÁƒcÿƒq™QüNvOÁAğ )LFŸ´ºãx»{{©í‰ªl˜h½\ pªgŞf#u«ğÀBÈÁ§#%Ö¸†Óî¨wª±Ì®Ë„ñĞO-¾mJà R¯Fæ`û-EçHï€ª„˜t¤U÷ÉÕQ·³.e&¿&·˜Óìu'ïä]2Õ]%ûZgrGõ¥ÅÁSĞHÂ/:&V¾§$øg²>">éØv¨²f>	ÕÆäù•)ç¶Ag²n‘1Z|dt(âĞõÎŒSA	\??¼DÍ{Nà­•uÒF~ğ¯¯ÆÉÚ¯Ã¼=:<õñÑ )èoáÌë*´/S	­Ø
+£”Ok‹Ñ_Í	”8Ëz»¡ÖôfĞ]ONóê¾_½ö­Hæğ)Ü‘>}»—Lë®=s>ùD8®s?¾`=©¬|‡Y¶n×ãc ‘Ü÷FyDÊ¹ ‰¬rÛÈMÛMæ•5òû>†è6+Î"2¿®‡©wÏåö$ SH\rØş"m×>Ó+ĞP_®jëM£âl?O;ºt8î2Ò?tô5v>ÙÖ 0p~¦k´|î’fŸÇ:a’6*p«
+Ï…c…¹~˜AÛÁyÀì^÷ôË!û4ÿ#€½vµtƒ¾’8âè¢“é¸“Õ¢”gÙ ”Sæ@< ã/­2CdşˆZ|^<Ü’UÓènÊ7* R"Lw¤oœTÖBœ6WÂtÕc™Å†ø6[;F[ßñKL‚"Yávs¡R=aë7mèä¨w÷“­k`Lœvß!Ç2YÎåİˆ§ãÖ•°EÃõÓsÅÏ,òzÚRbê,ó5oDK±«²$y¤Ü­·Vç,—Ô¤Qu<ÇMŠ
+of›Õ¸öÜ£HË	rJ;_—Jpêòbã›v9aÚ.ô¿èxùAoÙq×LúÒY¢ƒCÍ_“&Ğ°FİÕˆVJ¹Óå³46å¥œÑ•“×ÖY|æ±±;Ê­ŞÎkCÊçP“ô}r½±˜’ålõeôt%4yšìIEäÍTû|QH]ñ³'cß
+ëqûªÀ€¾’ŠzşPWÑûf	ëç
+\,uG4QõâòrzEDõt³4¹×¨PÚiA—–h\@Ë¸É Xy¿¥kp&cöüïm]t¤ÛOÉ…[~1İı× }¶œ$·vGR¡Ë›ıO«:Ôû8ûÖ³L’<è£Óf5¤fÕ?M4RŠªÏÈç!`Œ›Æ 99TÄ¤µ‡C¾{Ş*è‰Ëhc7¥\‚Ëí‚\«3¶\¡á‚Ùš-Ñ@ÀË:hˆ: eyn£7mnBh¸»1W×¦š?²7H¾Üì— ’;gĞQ0„ºÆBìyb¦Éz°öÜj=cÉQ×Œ8GYáú;ü”ùDhéÌ´‡<¤ÔŸä°­-A¦¼0e…Ñ)Â¦Lè7Z¿Í1)+1…iÕ×ıD¸ªÀ.Y~xÙ&ùó—u·~œ—Q“ÓÊtj/Å˜Ìöä?HD±ûû‡&ƒgåËr=ÿÁµ›‡nNï««ë—„ö{JÊy¶&òÛomŞ|­1ß¸b‘ CÑ‘Tª–çâz¶é2k–œŒZ¥@™ø‹Ä= ª®€FÀx~9Ü‹ Lo2¿Ì_%	5ìç&f¸#ÇJÏÓYßÔ·Ù¤Õ­‡¿l‘¬V÷¥’'ø¼èü5*Î3bZğ¸£ãËAoÔt6{dÂáû—"×óş*Ÿå†Z¬0§ò¼JÑŒn,#×õ\ø|;Zê,È?÷u ¨¸	¸†T$E–İÿÙ%—f7­RÅ;Uå¾²EFX‘tâk÷qYläÓÄßD7ba`•ª¸øÇàSbno&îM»™›±¼¨9vÊL&†:Êî¯iÜMu{XĞ’®fè³÷ø[•·È	LEÈ69ŠN¼¬m”5>üÇúl÷Q›½¦„‚Î¢•ºs´¢jÉ¥ì± Púb_­â]¸¨=[k[‹¦ÜÿŸ$†R]C+öÄˆVL¸Ëo)é¶í´ĞyrúeeÊĞB‚¯ùìÕµ~©	I¤@õ…õcÎ3`ĞÖçÙÕgÎ¼YÙ†pgBrŒºP8 ‡,÷¯›FûÖŞ“ÜŒÕÏ‰^<KêÌ*KE}Wà÷¬f&«Öí.x‘yàc¶ó÷e'tŠ€û£ZÈ1cv2<9àP#xÊ½5àè«¯?J‡•ŠJõÜ}i~ÅÌFqÂÈê*£Fá{jö˜æ Øªßzzc…½iœåGÑÀ‰74bv]"òrm°»› ó|‚M'©éÿ(ràVÁÄ'¯2îÁ¼üàHşşVD‘üé>¡Ç\Íé?yh™ş’yCº4s@·–hI‹_&¨÷º
+"áş„OIô%Á¼Ø„­Ø´$Î)¼ZVo»ò!×ïb;òÆÆşmÜ€ñDó]pû˜ÑÜúdO|p¡‘£Æ ¿iu®}}öáè63·èÁ,J
+dqÛˆÜŒwªå×s1F!1vIÖv3Ï7ääŠ
+1èãl;oJD²¹[s†P«Dä`³ãhp5—€ˆ±ƒüà•òÿ¯—EM°´ˆìùãüê`Ìhi¸i:€¤ıä}ˆÌ¾<ÛQü!MZ§W2+¹Ä"yşdK¹œÛ$JÅHÖ.>ç4{~6‹Î—áFÕ ¸/¾på+[e´»¼×éSÊŸ ŸÂT f2o4Î´õ“¯ıÕÅ–Ï˜”¬,Z-[„ÔğÓ~¦å’(¡åp­a¨Kr”Ì·ç êR6Ï°ykÊsÂ½ım]}Å$>ú„¾\!ü$uã3³ëøæÍ­ÎâºûàµEló=aQ¨–GOq©`…dí™œ®ÀFÒ‰¿3 ö:Š‹cÒG¯‹#+J‘’gPfbEa °1³„
+2ümk ıî”Ic»Gâ!^°ØÈâ€Š ^íşLun½L4A¥wpS@ËåŸÏv!£V-ih²kZ’m½•áD|WÀy·âÛ}ÿìoD˜‰Ài‰â+©ÓÚ‹ñ¨wZÓ]æ‰Õœq¥mc¬‘cìŠZğ‡çrõüèøZÜf4hO¢Ì,‡$ÈÒÌÿæ¥aŸÆl»Üªò:¾i2¤ ë™‘…[7“ƒºÂ‰YÊÍ‰ØI6ònÊwÃu
+ê–¨a»¯sC6Ğ©™BYf,ŞAÿşV’z¸QœGBë¾<˜/Vˆ‹p“Èl¡%Áù˜˜ÀöÈ¦µ.øÕJš©¯”Éq5ÅYĞ–•–À9úK_ rƒø›ÿ¼·CÍ°,r–‹m‡
+À.#kYR±Ë@ı©Ú®ÚëT?5ñióË¶ğ—;ç=øIµ®ìî"fÙˆæìnaqV`-ÿ=,gŸ´¸à¬¥Õ†±ë4W}ùÙcë©O¶2èìeı˜o©hÛ±Ì‰,âTëÓCûjn”îÖB	ıRX8ÏDño—@ú>|à3µ"ÈñA’NùM¾Õü–ÓÁ¥~‘ä]8/U¨cåäYbÈ‚GxM á‰Ÿ FÎí]KÌw%LØ‚ƒŒMuc6’ì3xaû˜êRˆJŞ1Œ‚é0Å}.h‡˜ê0q/R_ŠÒ):›§ğ\l™‰ïğ9íRy#e!XO±i|ÿ%Ø F3 }â+±™c+:\}ìa7e ŒÌiûcÑ»0ÅUÆ¸VŸvV£$–Îeû•êo\{¥AWƒ'Ñ âßÃ¼ß'+a.—ó¡½Ä1Tó\0íd÷õ„ÂÓ{;>“á4Ñ*áLCƒöÚ^å÷2me¤g_n¨…¹8ëâaïcanJõSõ pêš¾ñs{_‚¡A¸ÿ°d˜„J ƒ‡©Dö¨53¤Ğ.%¹ÊO±‚×ã¦=äw²3OåJz8LïÑA]†…"tNÎr$(Y÷é|@mdù»rÅµ´öWwmKÿÙÔ*ÜbÍ%Ğ2™)`FU“W>w¡½÷ênÃãKA±Qh uÆ2U8:ËH™·Ìß¥Œb1÷“šÆùÏ-¥´~@¢Štc“p*äå+rïoQäğY6!õm^{ùØ¹ÎÆA~¥µŠ¾QìN;^ÿŒjÈöo~geœj!eµH¶‹å‰àİèGìe°WÃ+«÷Æ‰â …¿ÍFiiˆƒh§ı‰¡h#dˆê`5ğ¬:=©q½qB±Ê´
+5ş§9ÃŞ—„vòW˜Qç¸ã}šú9¤V/y1Jİ‹Ø12ö1í6šaaæ2-ÛWâ‘s†dgÍbrÉ#4vŠœ‡;Ç_‡”bI¯º
+—Õä´†Õ}!ÿe‡x~ké9¼®aõ³7×ZªNp›î‰¬^/jÊxñ‰»QQº®‹2ååj7•"³f
+Ìo¿ò+ lJÿÆ§C¼Eh½ãñ1½W¼Ê%7OEc–0x_@ó2[2)O*k]–hzƒÜÛ©"/{1bİ9Ä¼1æ9ì6!RÉU¢yƒ:Æ¾r£îs› {aos›ÃÒ>T÷çAM\iâîÏ€·áÜWŸÈ¾|;ï>a9Ã’­>>Á—-ÂSÙ_ÿk¿ËƒÌ„LT®|O)Èœ‰?Rw°kÚ4¯3kD¿9`™ûªckçq3X)o5—‰a{‘Ïx´ã°zo —é€‰¾î®¨Â8K[ÆñKGó6_umyfGK&­ÖÿıGşU7HSM®bØOË/~ï»®t"1#«ğÃ\Ş'§:<ÿ âıÄûŞ*·ğµÃ¨Û®
+¼ÚWÑKÉæÁ*´HÊ¼,—2ÖïÃB‰1l©<ãQÀıÉyĞt}wµ\×‚Ú¸+Ò+,?tKÄ=›=Oîh€¹TD":G%“`®Ò¼;íi¾ÍcfuëÕ¥O¹Ÿ-Ì2MÜ™¬Çº"Ùª­‘•t¹¶úpí`åx)Ÿ	ÀÕSoüzí… - “ÈÍ„Aáş½Ç5™æEd±À ÀŞéj%+DÀÂâ¸*?¢Z·Òb*ÿ¯FO²†¹K-EPŒò¸_Z«6íğÕ0{9ş}¾´R^Ñ58¨ô¿Öó
+q°ê°{*ï™Œo [JZ‡ê[9‘µ¤Ã$\ã†İÑËîÑ÷LèX‘ÔpŞœNc:‡¨­Ò|kOwÌ¥úVƒæ—‰öæšÒïóÆ;Ä¶Ga¦¡!}«¬©‘ÚÏmª`y 2†»!Rà:GxmÇ{¨}zZh*_âÉxo
+ñs¦K'N¢ávÆªˆ®iHŒŒÚ»½8á:ıÓS÷‰’–\h£]xÖE™É´ú¥à¹ŞÂ4ÛÊX&ÀÍ—çd…?›à$=ûF”ÛF«ÛÒFäKd‡[:6fŞvŞn/ßwç c»G¿kc0>®Ú>Šl×6¬>ı"Ú&ÅKc/ÉŒ.("´t…pİhÖSxïg(Š­pKc÷Áƒ2ÉwW¨ø*AH™Å¥3cQ‘J­¾ô‚¥ëİ‚³È[×‚ÛO6èº5±O`Œ9ĞÄóœ¡‚X 'õøÇ™ûxğµB8:çsÂZQqm d7‡¿İüJ~[À´Ä¡âŒ‰äHCh|oş½v€/Ì	¹¡RD>6>%ŸGçœß· ±×q÷+Pse×¡»ë íõ%’–\ãº°,U2”c ‚LtÁrÍ«›¼ıq0¸z­ ÑĞÕ´€­L0¯À‰UÄ¾ô:_£°“ğS±º‡ª!„	ĞØÜ/œ=1i¥›æ£×æ…EÙ1`¤'Æ„cÜœÙ%<Ç$ôIQç!6y3eò™ó´4†Ã}M­eƒDÅó„æ:ÿ³sØóV A6'Áµ›zE[ïl×–|¸ºHN!–ş—F§,ÔT}}`cècæ€O=Q"™ôÌ‹{•ÉÒ¯sñ|™I¹–™*nLÎêQb›¸¿ »oÛ/uµpê“§BØf¬›EÚ<6'çD¡Ó‡Ã×wi¯®Fh¾±sšw¢–«ï1„OvófQ+aå2ÁªRúgÇ¥U‘j)`kÛı,:É†±³ü½htx%ûPóˆ[¹<Ó<}Ä}#›Â_un¾—q¥è?|0Ecº$›ÃGßĞ÷Ñtö™¡ã$º0İ;$$\á×mEº!Š;3ûÜƒc(»š¡bââêxŞ„½<öÑP°Â,€T~¿ßå€¹ ^pôuWûÕ˜fëáÓRøözIB îYì‡xÍëR’ìù¤=‡»¢VïùöğŒî,RıÙT5^Dµ•—q"àX–a&Lñêí ]Jãy5ğhŒ†ãÌÂLÈ‹‹ÍU€·Wœîß–Ò¿íŠÙ9|ì-ÃkJ8œÂ«rÎßäøYïœ—¢ƒ™ ¦lóT~Åö˜x2	©ú6Ìd’¢EærÍL¨´!»{álª³J¯_È¢E<;#aW—Ã¦äO7w,oô&ÃHüµûO¹ÈÓ Ó~ =WfÛËó´Ï›<‚­ºÀçM5û½à¬}H–¤+¿_‹ueö[¬”B¿Úˆ7aQèm[¸Ôñ3–$¼ÙXÈCààƒï0\L Ôªr‘Û”¦ó]h+øš
+¹UÖ£ZE˜Vü_x\¡‘‰ğÜhmóíÒ{ewùÇ¥#O£„Øqë„@÷tús?·kğD|#
+[|‚¸ıxG†È-G·,ÇÜ=¹¡°YŸ	0†™† 5Œ°søª¶Ægõ!¯‹¯KË–/*ñozqœ©:õ)Sè÷‹[şWÏ%»É­àKE¢PİÃK=d”>mV|È×o&ÁÈ9sP¾¹lyvÔø@S¨—ñ¤óÖ"£ÛÃªÖ”„‡
+GTéÿ§‚!Hîz;ÎˆµŒYJ´zsB—¨ıå²8”Ä]—d"%b8ÑœÑò+|jóßMJ3ZƒÛ«Ñ¼nü©OÆÈl¹äÏL8©„*ÀuWÆ¿~¶<²ÇúóO}OIÛ>ò?X7a4;úÛ3ä,¼	«m„±'tš™HÓé³¿B¶ |¯¸Â˜ºzå¥êaSgÕ ´c$âí‰LÓR\r~"zN°æD­hòÄıß}®,ÎÖ|@7¯èHÒŞ¤ÊŠ×ÅšˆWhÕ‹’/Q ¢z¿%şü²ìjKşIvÏn}@øH‡pAª®˜g‘£?‚÷/ìƒS§©zöÜÁpÄµÄ×NĞ9 E«9f—0À'1tHRÎ«È-ˆy:Š%ğ'’ïm^Y„ï¿¼¹àÄCÃ+Ø]ãù^NEÅÉOÄ¯úÊ×# ß-e—¼•ëíóš8â“sşyW¿²l4M]zÌÊ{«´vE%Y´§ĞC{§?¬àğ#ŸD[0ĞØw·æÍ{Ú–ˆ™ş#.D£ËéÚ½…üdö¶EC¤røÛ¢šõJ¿ïpÊ1‘Ì²cwN#®OB5¤ôª³/ñÊ€8ñ.»!›pÂ) ¨éäw¡Uõ?oÁ%vEE?øÁßrÄUcÄMlÚÊ½»^&GèòŞc¿EÏwc ıĞË¶foŠmªMÜ£íİ<eÛH­Ê3å"Yå¥áK«ß|ıjŸàŸ4¾Ãµå:^8Á©T<]w¥ËGÉé&nÎ4à[•>2D¯¼µë.€J¦ñÎ2V©bûÑªHj—lh õRµW¼R§ó†±Cy¸`æã‘fŒ„¶ùĞF~F‚äşºÔ1èLêj·§EàULØ“DÚiò‚(¬ˆ÷ğéÔ^jª&úîY"8Ö)ºztŠ0áîTAıH0FÚsè‡õóôÒ ¬^OiR»ä}ƒî”±ë³p>‘®1[w+@Åã—øøØ©¯ßùYl0÷€Ù±ú»lÓêâ!~N«7û
+
+¦Ê&CœCÀsÇ]uÒáì2?UiÊQ„Y¬j£vÒ¦—ÕáVw³Ù6ñºÓÅÃì‰"DÔûoÖ€Õ†]|É	¡ÎÜáéä’ÈŒ}•Xªq¶!Áÿâä$g?õ¿F¯8Bø6fAæƒ®Ë<Í;ªnyy	ÕÌœ'I@t²7¶å{R3ëˆŒÿg:VÏÈµNR›Åi€Ö¥[Ÿº(Tç)ØÏæõìİsJŒ[Ë×ÅSğ6€&#üÜ+Kb¦ªb7_Ú›u,Iq¾(ıì$>k9N³l1ÅİğV5£-æş`—W &Cì”¤‰÷¢«yÉ×´#q‹då¼µb¸'ÔÍìöqë³·~j»©¾/ÎÃ¸x³ï uê/§¡ÇÛ«LJq½¨ÎŒÌN*CØÜ‚ÃĞ±Î‡_$T-ÑN¡l"q¬³®ú'Ãæ—22½²<âÔ_İ}–‡k[°„MO¤ÿãÀ›ŸäIm¶6‘;ÙSÑò
+QtŒßĞÈ‰Q¢Ê¯ J/O½hä‡h¾‚lõâS3A›çL"0£óànü Ùtë_Ùê.†lÔk;N¤Œa'~†4‘í§ÂD<²å;X$ˆ/ö¦+õ «FKGZq—Â+ª?Ö‹ŒÜŸS¾k]*”¢àw?µ–9ØÃ¼Èa Q\¼—·Á¡)ŠÖE2I¬í»Lé
+İGµeÓÖfĞŒAƒOu.Åv3!¤@Gü:TuDü ÎÌis[Ï’¡
+m¢¶K¯äU¡q	 `£2;Z½¦{‹m?—ÌjZ¢öb‘ÿ¯—4LPIáH XDÍ+,=Uó2€n.=$ÔëìÓ<aZ/¤ô_’±»êÿ² —àí.ÎØ•‡“Á§\ô‡·WS{^¢ÀšxÔy+bÓñ†“lFV,
+„[Zù¡ıÏ¶s‹î¼ÈHpŸ¶¨ªp.ˆ¹¿Ö¦c:gÃ¨èç
+®1OØC]ü „Fƒ'›.¾|@ áşûï6½Wqj¸Tt¬ğB.V¶<6ËÀ°Ì#0xÀã¬Áà(ç.Zí<J:$[}Eñ,"¢vù’
+ğ Øó 8‰}—ÖVé!|6Ÿâ!Ò±­)uxæ·™ª>gIBxnBï(wE¹Ğù ïÆ
+X¿”A¼]C3İ*çHÙ½wád¹!Ÿ7f]Q´Àjğ;À^Ì¾PŸYú¨!´@şM6¼¸r4Q”v–¨Ei
+´¼ƒçoúÃ¶ÖI"óOøÌTF–ÂÍêÁ¥;>É–¥y”Ğ•6àµ°ØÖÅ2úC¹…¡Õ;üı¹âûh8Ä{”}‹_ŒªãBƒ÷WRğÇY ‚†ÚëŸTóõZè9†rPğ»öVâ(6=¬ï±~ãìUÃgZÂĞ£c%ãùR¼†°x+¬Y5WXR]ÙŒ-˜€°íN‘Ş^Œ·4t$ı{œŸ”aòTŠ0¡på'’àÔ—W”<ÛØ±\ÕÅêÚıí Ğàİ„ËxA²êdç!«ûJV¬dQÜV @ªÇÏÌíĞI–€”¿¸®»†L,¨ØÃm5º[Ånêÿ,Â—ñ*Ó_)Ê('uä`üÌSúµöÓĞhÓ<FÆ˜”P3a{UQrı·(#Ÿmù¬‹ñçJÉ–ÂœİP?º7À+ÅóÎŸ˜ëğÑW{NCX[&í+[³¢#ıú7›…E×sÛ~$¯ß¯îèPóïW¬Ålóm§„Cüv–šì¬np”D6ÂÙÛv“ß!sÊ£P§)™ôVêõ;Xy‘œWèê
+Õçÿ`ÿqÅÎ~f†ĞRé‰ßNE~¨öÇµÒ[ìíà|8ä¦³³šº ^O¢jÆÚÜ¯¶E½~WÚåuß³Ù½Ü—é
+´U_!A`UJ}šzÀŸq®`„½–Y üŒ©Ìäv=´Ú}6™}OïÊÀi§%²3ªg~B¿‹à­î9|ö¾Jf*Ÿ…PHV(Ï#`(¤§/|÷± -ƒÖ(éÕî¥ÒÔÉ>ìëëîJu\ñ	?m|Šè¹7YyÈ!XìÇE@VœÒƒò6*Ö‰AiÑÎïò„D¥%ç~ØÛ{'—2‰æ;ug¦<ûn½>@@5é<*s¬.îIhB‹üJÍÚÅ,a­£i¡:š|$¦Yu›™]“e°ŠšeÄ¢ˆĞÓ×‰–}»!}$á<nV(üäÈvnôMæ’ZË Ì{È«º«áò(.ñ;¬bğƒæ.~yp`()¬Ò¿Tpl<°HoÔ]Üèá_J¿8
+#eåy¶+iA=G¼^yÇ!¡¯4Yt$Fg®šXß’p×ìÓP vØßÒ</[EG¹²õv õå“ñI•;Y¡õVÂ'§İ:3]mi%f_ÅˆiEÜ5İwP¡HB†¥¦÷xza·vHqWınXAÑ¬Òîà3«0ók Ú5R°Ë=ªaŠ‹)rğÁ¹y*0`ræ‘æ™w>‚¬Ì1‡y‚Venó
+:Ø[ø² yf ¦|$Ê“~qïX®÷—·äTª@À!TïºûÌç%õØÅ6!ôOër_e¯ğ"*ˆ†­J„qC©4OÈCäyUMø6ŒN?²‘|w	Ûü­Ò`©>ÿÜ:2é¹@€ÚıW#ş6GD|œÿÕúV×–é»şÀ<öBˆM!*èÅ°ã%¼/»™õz¹%òAŞ	å`RÄ_…WM·pûàÎ¥¶õ”¸³Ö&äÂ%ïÎÜ§¿pÎf.£µ‰Œæ]Õ˜4NĞ­hüÅÒMwèyİGe¸z:³kÚæÍÉväè¿~‘½€EÓ#Ú6,ÆãÖY:ºÛÜ—R~f±øN,›tĞÙÂüÊ]øm@º*hGŞ«‰‘IvL†(ï­ræzÊ…ëĞwk§Îà„¢ ¢e÷—£Ï“ÉÚ/<è;v"¿f‚	¸N·5»R{"9ãlGXõxŠa•"Ën5S¬ÖG'TÅåÔg{!‡{0;>¾®ğW•(Xg—,:‚é÷m}!æ„ÏÌ`uÑ/yİîÃÙ¶…ˆ£3&ùI©CôÕãMË ¾ÛÏ6è$Ò`5dêÀ'öˆl!íÖë9Ô,jÔÙ'³*•–iŠ}Û<Â¢H®JûoÙ•İ ]Ê%´u„ëiS¯PÔQU\ÃÍÍ½Âjù°7âÌö’£e<XÂò-CîĞœ
+`,:üÉKÛeíƒ;"Mür¶/
+¢jbèª-®P'R§²ÕqYûÊèÖ¹*/ëß½y§mD¨=dJŠAJ ø²tğìX—ãÇh;ºıwRSğ–…ZŸ.…Oß	NÊf¸DÓÛÁ,5—[ÍÃß„‡ˆ€ÃìÓjÓ,&LY‰vÛÓ±`äú‚c’OUeay¯¥ñ·¡+Âx~Äì!_…°jÖCZùîn#×§óú®Vğ$9³¦¼S,’m
+CÈâ„“r®R€ 0ú%ĞKh­W2Æ¸# Ÿ’²U0Æ-(óğI\O¾~òŸŠT
+¸ûÂW<ò!’l…É˜YËÃÍx?¨Á«bŒ9ÿ™A!ÑWÃõË ¶pÊ®*Y°&ÿ«â²1GorÖ×Š	h@Û)wİÏhO8^¦ÛCÉıÁş±8™=Í<ı
+y™ò’–ï÷ÛNF>´Î~„¤±¬Ï°Zåã	õ=ûÏß.ºèf ·¡a´”<ıÕmKáŞğX6ôlã‚¢›lğÉ« ¸œ{+o‰‹2|‹5Z•2õÁ´ù½c9~@ÈÄ³VEvP"+K¿®WÈdH§^#/=±’ş»7˜ÔûÚ.ã! ÙŞø÷ì2äü\@cõŠ1Ó–^¦x?Y…ö êèšMWƒó	µğ!€
+"£³tÆ^'ƒ@âò]ˆ˜l±[ŒîÅLÅg*»;ƒ “{\ÕîÍ™[7o`?ºd¸‡…Sº‰êáGu4k¼/Lš
+Ñs»ä, z9 UGÇ*aHˆ‚Èš–ÅØäëØİ vüM©d­æjc“.×eo±²Nc$²+Ï§˜Å—àihäx`(ï1ºKÃÅ½#' F´4Ö‘/>áèİ=|DçÇ]mÎxÏ Ó=²ï1‹®˜¯5T/ñ&n±·ö§TáÄĞ™©Pv¨ºsyÜÚ`^ÓÄq£Ööì4;İKq“šr¯TgÌ•
+/¦aÓÊjH"î¹Â¤ç/i;â
+¨(!bvß+F`CĞÓdq7İ¶Ğõh½E˜a(©xÈ¢~„rB½®¸ÅxÂˆ4~Âï
+Ê}êßÅ“k^f	AJ±©RŒH±“¤ŸÕ&˜Ò áSTšU$”©Â	OCZèû°1ºÉM1$??az’°1G)ß…\îF-ÍÎwGZKtèv7œÑ;X(¼Ê`0&A7ÿ<ÜF¥Õ–)â‘.„EÑUXŞ£Â¢õM×f†hhŒ.‹U[¯‹x‘.ªØw¼Ú»ßSÖi‡îäÄ>boÕ¹ˆ:mã@nÿaJKrÃ˜Ø­™—£¬åb]€Ä’Tœç0ÒÙ)ùWµ$ô^P«Q·ƒ~­y\¿ {}„Ñ 6„8Ô¯måõ?©ö=‚Ò×ä }××sz[Ğ”zĞIK›Çåñ€CÓÂ×.k!†ÒÊàÅ•ş’ò£¡Şr_7C¯W¦‰è‚a\o…v--YuòñH)GÌ4+fa®aN©oqAj%ù´†ô8nFiçÅf]8?Ì¤×^¿=Îk‹µO>°y FYÏñŠû²ÂºV~éåÂ—[M”ƒz+'”ùÖŒ©gMv‹Å›Âúš¥qóIEÕhÖíè-FØâ<çÛµŞ”ûd)ş×MGeÙW^ÃùÂª¹®„]¡§—×7 hiæÎI4Mß¶Œ›mmTK,rÙ´ŞdÛ3-…~)vÿ+8êa1t•Ki¹¸±/Â‰^Ğ¾8­X½Z‰õ°’~°Âa3·`L!´;­Lü$¿Ls¸¼k¥û'q™Ls©n€¾7ablævCôgŸe*;4³—eÅÔnW”H[š0FúVH>`…(Oxk(iNB¼G¥yh‰°SY‚2g	¶´7zpy½‹=h{­~*Ñ|ùÁÎíTr(SÇZxõµÏÜÒÄn È¨)Ûã×°¨IÆ<>]…Ä^húÁÖa™66'—ù=\Ì?õMÇºK™£ıá
+–Lq4óŸ"…ç«©o†püâ`ƒÁaMPá¯Zmó¦À+-ÔGAæ–ÉÂfç,î‘“ù_™™>ÂîVG6X‹©aCm{£ Çç `^yö+ŒZ'‘<'uú?3Ü§²ĞûÂÆ~¸,”Ì³ÛàÎV°¥µ™Ü\(5¡!„á$õIñruVLÙËè+fr[½†©
+¢«'„7ÒÄÈÄO©µ‰üğä·.u8£)>ô©Scº³p!¢¸ø´Æ×òæ‰åv=í¢|ZEÖ³µahOGny‡Å|ãÓy½t(P}Û³]mw„v:‰5ÊhJ“>£Í+¾±¯¡Ëú~ºO"…\¥tÊøĞ}›Ó½o¾Ş£øP·,r÷ÖßpÅÙÄgT®ºÛNæÆñshW:ê¡¬©‡Ûª“;¦¹Í†ãP«0ƒwÎ>y&»r®®êB”~@2Ç=HëŸóPËÉ“ U.—d%’ŠQÙ³£¿yË…¤Ë±¡3•İd©ú´şÆ^LJ’®“Ò?æJ-8Uîeª×DnÂ¾á#şâŒ»è~öøÑä)¢ã[X7a‰Ôà#¡ıvb¼VC¨Ä+vÑ‹œkøïÜk8wOeÒq‘Şßk”ü#:z‹ş¨fõ3Ö¦³&UâPZ :nÔ"o¤Št‰¡ËÊ×'^Öà•€ñä¬_ízµ«Ã]\ê_ØTñ#4ÓïZZs•¥ü®%2yxDCÊwİ¹~Ã`aÂÌrkØÊî„óƒ{Ú¸C!gøÇöu>œB9`%ÂÂô2†õ7¤OíC$HfæjÍµyà)yƒ„œgw—qà0³ƒ	r)ğdÁÇùÉÍü‘=\¦Fè:ô—êO
+Ãô”K’N¡§ÜÔ'ä¤4‰"Y[¿9?-hÿ&u¢è³ù];ı'ÌÛ´vVZ«¨9büÒ%o|ÕôĞü¯)]òx#]ÁJçéš“ÊøÚş‹ãø½e¿š'^sDÒWËÁ”Ö¨¬mºfêÄÛÂ
+wµ‹ÔH³º@	ı‡eK¤ 'Ä-„,„u–E1İk91—Ônƒ¨dyå™B­§Al‹Ó&|£¿·ºãùØ„ï®©²>›~`Üº-7Áld 4/¾i5â­×2"Ìi;%¬WæŸIQŞG€j¿U§ßJ]×şë`:è}Øp‘ÿí9İ$)kÎeñ.'ÚŒÉ#h!Ğ ƒƒ¬şf-Ï}
+
+ }öi@yÔ)ÿ'£Åñ^xÁnO:QÛ|	ê¹1l$t]2úæZøÚ¼‹¾‘6w¹Qé•êó´|(¶Âõ…(î¯2GœN½—r‚ŒÏMõ1&†Xş[2“Lü«ş9*œvWÈâÙ b-9S	ÿ®w=·Şú°‚i|X’?Ğ,¬"æ@‹àw··zš”ÙèêÜä!J­µõ£òtq{Bä'êxï<`‡U¬d„(Zò¤Q„À»*æ±ûŸË‹! [kºGõ+,6 _åÕWI "ğ´S ÈñòĞÌŞóÉÍiŸRÂINñ Ñ	XÒ'c(¾W »ëÁCÇkŞÀfT’ù—sòúƒòT,^@äf#<™Ú®ÔÃ•ŒL~Ç¾®Ùˆe(Z‰$WQ®Î±geÂÜ«•te©ãÃ‡Úà?ª8üS*ÈÀî2‰½O|·„ªhdHõ\t‡×æíß(µå¤q (nJôÍãMd‚]ö#uT¬÷h¼BğÕ{oP;İšÙY9£¿`f×ÏDAÈ~­c¢š çÕzªH˜=¹•:gg3î[ç_®ÂGF/!0CB/ƒbó±”Ug2îÁÈˆBW.e£ÑH–FÒõCó†U§
+˜Ée5·íØ"Ú§‚×ø6•RÙ'³‰ØÙQ—WÁûÅû"«…	¹?N˜H÷ÇS¿1	&Ó^#H©„Öfc™aBE˜n]¾!¾®ŞkzåuP¡ZÃúì~ÿî-µØ`˜w5+ÖeWRxÿ¤›“ nı¤@‰pZòFìÀ¡è]KÕæéèVs[Ôó˜ìÒçOo+|à ûX”ä¤£¢Ğ¹×ùÃ†4)ò³Z<t9si¥\d}©LDPÓ:¹é¦5>$³lÕ°ÊcÎ˜XÖ€i|Çp€4©Î®)¤öß
+ík"£Ì*´^Ôä¨ÚpëÇ‚ 6Æ?OQ²–ßçŸ+vK]°ùæo™Î1u;v {Ò$7Eº´QP[Ìû2
+I„Úäqx¨õ#Ãne®R§iÉMœ,Ôë€ŠH$43øÊbÏfì·>şÃ˜œÿ|ï
+}ÎxuO-:—º„j™UØ=Ÿ~œSÀ™ßó;@u€ÅÛÅ0zs®Gê²¢­¢Ç4$Æ¯\U‡"ÎsÅ DÑ.\)tâVy<^«3|‚v_&Î¿8ºoÏ¢C‡èÂÚÑÕ0±[’#ÖË?QSbp‘œ±c£ÄÈ70ö|ïª¸ìç¤È·¹Â£,ßîÿŸo½
+É»Lk¡:Q~\TË†`T‡å¼˜¦œ–]{ƒº8úØÛ²»S»ÔsîĞäûì7±‰1‰şKØşÈ	Eß¾M]äë/ÓFñ…ÀU½§C§¸•9Èv‹\R¸äqü§Ê¼I4£Fû‰Á-ø-Mzr§	û‰~%A<Ú?4˜Í"÷ú6-7dL‡c;¯Ö„¬¶¡EsR>_ı•Ãƒ‡BÓË¯F`I+?X_ÁŸòıû;	QxIµ¹L†§$t"ğ•÷RÛ0 ‹CF©Ï‹ıÁ3„:-#wbq2’÷Ü Vy…ÿ$ÀÁF÷`>#Lòãƒänk¥íù¼r`o¼FQËWTºK5(@Ö®&ÊNC[Ôk!ÚWÿ?y3¦dˆÛÄøÕëÇCzØQŸ·¦)Œ.(f_°SÈ˜A ürÿ±L'°İ#™–·­Š‘Y®'ö?ó«¥‡œÜÙôÓÁ²v[	¼p­õĞb?§VVAuMSÑc–}gCŞó'¯ÏŠáb_V-¡FîÓ(ªõÏy$‡,Œ²üg’hY¸ñ”áÔšÍB¥z`¸zqğ”öSdÿ"’Üö÷ñ<ğE:ÅÍ,Ù®Iğe!CG‘~;4LÂVéÁùx•–ğ±fuêá@”e{m·²Òè(¯ÕÌbÉ§×ZŒÓÌ<„ğ€t4
+#&AŠÑ¦.]?³tH1æ˜¡†Bß‘;H¹0Ä.Haˆ½óiÕoó‚i²åF7>1ñè× #[‘æE†,ïZF³mÔÀ0—!CÓ®(%oÔ€8ı:ü¥ÌÍ¾E[†LïÜ][å>0ZñA7ZSlÅÍº>ÈªÀÛCù'"L‹1ş¢45mĞ‘İÄÏŠŒÕu*´›¯!IQƒñFôŒâ(O´8†–ÊítÔ;ÇdéÍNnˆ5ú¦…:(°/ÙÓ»röÏÍeçŞ:æ%S÷noúPQA øujÊc‘/*b?G°$ºø)>¦şãÿ…d¹ã©×IÆ¢g(³î€´«]Ã_RYõG"4¥C»‘¬&ÇûŒN¾™2Ì§ æ-³óO4s\K6¬S{w¤û}Ğ|.Åş®Ñˆ7ÊFÛ«7zxÒªç¨T&H5_ıÃ•¸”EÈl´UŒòÄ1Ü(<èƒO‚‘@Ôj=G›YnÓ«rV_§FUw™;ú¹ İkH ½½wËìT[a0 _”GzÔäÀS)(¿‘%Ë9úbkÛ‰-i0'V+Y¢üE]sú³jYñÙd¾éõÑµJ Òoè`öH’½yI·A„¼âYÁ“Ê^ï˜ø(a¿'œÖ÷Ş8˜ÏfIˆP›Œç€lì¡?Üª`ñÂæç1_LL;4FàWŸJ¯rôj=shòn~FÙ.Tï>ºò¨”·>cU€L%*,šCTâ&Á¿Şqpª.ıqÍÀ¡hÏûŞ¸j"/Üİñ÷r~¯~G?ÅY?&ñçÿÀ’°G	§ÒAÆJÆ’u%=&¢Lkæ¯­Ô]FÌ2ˆK©ÉØ‘Šé“é1Õì¢l”C‡[ï²^a“ŠşB)?áğmëgƒ6fgêõ8zGíåòmeU8¬ßu)³èdIEßU®
+8ÀSÏª€ ¡7T×Q-¢DŠà¯’.çïëÎ¯\B“sPŒXBº/*ÚôØÙj¥h=>åÇˆË$!©yiğ1{,q¸%ÑR÷$E?Œ^ıq3““\ŸÚh£fÅˆº bæ‹†9U®—Dy¤œ6® }:÷nœ	Õğ}sªãGÄØd&F\Ñq6„¾Ö äğáÚáxQÍÊ “Á²ªºİéB;ï²á ‹ŞÛË˜†ÅßŒ|¸ĞU©jzeÓyÆxøKc$ ó›=†P•ÿIƒ"bUHƒè`oÕ–cÔiTÎı*÷æ,ó%¥ ¸`vY”*°kE)ÊräÙQ+^Si—Ÿb1…W(Ã¿8XÊõÃÌ+mÙÙÈTçÍ WWlt¡™a#$Òü¸	ÔDå·Û`äG!VhˆÜ“Ò£Ù*ëÙÊş+VÁë”:åNI¦L=û–²Ç‘A¾ œ–·Fì€“<FíÇ»»sü‘˜ĞSÍi‚?¤‡ _¨#UJµ3[Ä—âaÑpq<¡Ÿñ¸ùùYµ@å	ï&EQááA;fH)Eø”ìâh§ÕèÊÓKª˜ŒÌÓ9ÏòE¡6j+,Ÿ¬9½82 Ä¯îƒ¿U64ñˆBFŞYd¬§j”Iÿ?iÄ—KÑyÃ!Ú»j8K@ï­z¬Ôy¦Ê7’8LˆÔ	kß­ÖÔSuÕN=
+}áP5æH˜1İòx2]†w4Yw¿0	l™"à“—wÕÃar@à:ï’r4Nj³Í¹c÷G&7Üæ¸ˆH¸¡“»^R^éH]­±sBµùË!—5WÈ¡îç»÷N?¬OœGsø/¾áÖeì-
+»ûSÅ_zßª‰ñIÍÉ²ãÙ—I·$¦
+"«Ş(xJÛIzEb`Øw«w5ı>àì(z÷É·ŠÔ-½.!…Q˜ö¬OİK¥Ww;•:¡Š§OÆAº£ÊS.sÂ•
+5B¥w5E÷) “ª>VÖˆ	|4ğF¾>íJ¨²&“?+æÔxâçÍ)¿PaÔçS–çh'Ë‰cz(É×ösµ]º¥?šƒ+-‰i[nEçë,Aô€yM-ÎxSxÔ=#\‰ºëï­“Z¬¤›²Ú\¤ÎeªPÂ9ÉœG¯õU ²`‘†¯ÁyTxŞÄÒüüá$÷ÜÖ@>Iª‹_dË ÕS.£¹Ü»7§`î7”¸5-Ç4KQĞY`ŠA&¾ACX£{¬ä&ÿÅY1÷òò:…U‰¬¸ƒÂœ¶dÒíKÊr ùŠàïî¡OšNØ§º=–Ò1öåS>­Ãı?İ\²·L„/rSOx“ÿr¥ĞÆ©fÕk$xi5so”[^G\ËĞ‰Åø‚¨Ğh³cq“\çA“u—Òû¹Møÿuâ)wÁ€­áÑåÒÇ© .÷¢nJJ‰%Pı¥8½~ÑŒOR2ü:î8ïr¦uf:È­qå&‹-¹±Ç(Æ¯@Ã€Ošt_Æ˜qê°—-b›Ó&µ ŞœçHhô²0†[(Ğ7|WyP”ùãXîrÅ¡‚°Úd¸2îŒœ ”G¶¥ò(9jÀ¸É¦¤H—(z½Pf<E°fJRi‡C ½¤1¥¨ÊCß¸–£N}·™¨”¾”~Úˆ7a³P„qä¥ØÌaÒ+•W³ïì¦¡laåı¸œo"¦zÀ–TFo¸L]¯ŞIÛygS*Z[Å"’¶1ššä9/şyØS¾¶Ø»ÿÂË'£tZ…2Nc ÕMtT9š]ÚVßÏ ½që•_Ì?”~ìê~/İéÀå¡gí\<ô{r;3Ç¡·ác¯¼9¢‘ÅàM~õFk2ÆáEI|‰2Ç-XJ»-³‰‰ü¡ZÓ·`„°mCøù$ëz¢_}”b1~7uNc5ÆÁ[œÅ“ÉBWÜùdäÄÇ]w±T¤>§kL©3¸\…bFŠÈ©½çÎÆÉæÔÚœ£àşJw7$ÓgFGºÎZğØ'M(º;¯‡İúÊfpÉŒÅYŒNO‘2b|uÛU¾·Ø©ªÁÍà“Íz–İ¸5ô\)É[zê²R–Jd]Ç&4õÇµî4ö\Í®—¿™ã%#‚¢{õCç!– •õl=Yó±ï%IzĞÚ›³ìåÁ¯ºX?íà&‡Ü¥8vç[*M_¬Äßıa,çùK×ûâ(Õ,-ãÄçPÅv#…Ó´uP7ë¡±ªp§¬7ëğrXÕ™È›ÙıæÆ¼<hæ5æà'ÒwÀP1Ï@bØ<!(Æ´x$O„;”MnAıINšLü™¶½UƒÇ§¿˜VAÃVB”;d İøµ’1—ƒÕÈ '‚Ş¼€ÎŞ8\`sËì€i2ûTÚ?…W1i”HÎá¯¢èèÊœœy
+V{fË^<‚,	ÌfRfèÌø±69Ë‰0Ùîàbf0Û.Å³P]³‹ Ón×äuÖñ4†“³V¥l×ÁêÉ¯¦g?œ>§:dõ±ïÑï`»l›ÚÍŠXå£„Ê¯8ğ™ëu$ÑKP¯.eè)µ¢ÈŞ­2IS)Ê*B½{:NñÿğùlØ;Â“Ëå·4tKlÑ#íOKbÎ®éH&öW	JVámû¨‘Åg*j<©ryéÚkì¯¿¿±A…MÈj«q™ÃŞ-¶K6©¯Œ54?Ü Ûåg:72·ƒÆ_<×êk2†óÆ™}À9*Î5Î$¸şHü«´O4ÍŸ‹TÛ¿µ¢
+å‚¹úXîV}£cKSD{¿•åŸ,?ô„¸^ğc¤1w]2Àiån­B•„X·7ò‚p&‚Mõògvê°2{jï_«F„ıÊµ~JîruÏ¨¼¸ËnkÖ¨­ ÿ°ŠŞã} ²×vïRşè —½˜7¨ğ€KÕ,:†	aÁÒˆ7—vŠX°,2Ç®¬Àö£Ò9¿	É4j•k®$Şº~úF}òôa­Dp¾ŞbC&èMvÅ>*âÈ
+Nl*¯Ùãå œSu,•íÑr‡ŠB8$cçeø£GS¨ÌOxïSÛäÂmXnokre!…³oùHQ›À ráÆ>¦ìu—uË&e­$1°®x|"ÌŒµb‹“ç`ù¬»*JŒ¢·@ ı•P!¡ıt×D§YEŒB9Té#( œĞÙAÁQª Ê.k©÷nMXwPÏÎwƒ´Ñq¶qéuÁ›ØdòwÅ]liÜÏõÏ&áçG3ğMVêC)‡¼"‘>i‹±²½Æ’“púNÏIıQ
+¾Ÿî”î=`,T\Ë û"˜g_™Ó}ÕZšÏø[Ñ¬ÈÚØ"uªÜ‘o"HÅÆ‘wºY?™*ü-à›)K¹rX£(¢°2sÑ¾ñÔ%lãŠÖ¦™q“¼´"÷Œ¾F	ú¾ap>È…ğ0Çg½OïıãÕê@Ù]/÷cÅ¹¨-Ì1¸“À´zØVZPî‰'´?>nÀŠ2rñË^³ä'½0ª±C]–¿µşˆ <#0"@ÓPZ¡Ê«.¢’ïWŞ_;½§»¥kJ¤d~\Bé=#W“”"ªLœ1sÈ¨½¨¿]J°Qæè¢•JéH5ÜÖm&¬¼Ô%ßH™sÌÉ7„HF¦P$Ã¾Æ²~7£¼Ä0WZ10ïwü-#Š ÿ=W	]‰ ıY1/''1K‘¾}ê^ ‡;K¶½µiå‹RR“à„‘úz$O.Úà_(5©L„ş0ÀãzïÙB™“™L»ÌŠà¹P”Ô-b`ë0­Yš?ÌÕÄÍPm9Ç,ô³FZàOàÖÑµ|ÚæÏ†ø¹!ôbgù`ñèÃ“OùC¾°ˆe.€²«¢£ÏÛ!c’7‡8¨uJ„ o5FEæ–¿È£„Ò¹ÆA`~“8÷¶“£ğS²ˆ•zÒ5š
+z%h×¢=tUÄ$·›~·tJ.TWÙ‹D¬–Ñ·Í¬CÏé‘1 ñvƒÂ‰›eÆ­Ÿx	›]…”SÖñpq»ÊN¼…ªâêMT¹yâÔğšúĞçLpêEœÅŞwî±²aËp’É¯H?ü{‡Ãßp"|bºÖ"ÎÅ G#ÈëÛ±FİĞ,R…ª‰İºa!S¸¥yn_®NÒˆr-8<‰İÉVXµ¨`Ğ>,z×¯RWÒ!´rR‘ZÿĞ¥ç«[4êl0?‰‚É[ıDÆ¼Ğ‚Ğwñå’]Ä†çü—=`™ÒIµƒ_Z@Ğ¸¨×MZ2°vî»ŞÊÀÙÚøµa¸sÑœÇÆ$«â&@ŒŸı
+BuÕ+¢ø0ìÀí‘'–¥b{ÙLÜ¸Ôuí#ùTñ[Sûˆ2Ÿ›™K«ÒÜ:``éd¶ï¨Bw´Ñ•}D(&aâq?:àWşNêGƒ—Ùbb„½Ÿ©ªMò$~2ê@uÙWÖô? €L²F¹ò´¹—µ3šëcGZ¾3fà¨ßÔ;D(wÂ­BQW†E+“ƒ¥ç8öh3‘ÉQ-6Ş&æ5ÅUsg„Z€  %Ò­éûpîí$‰¸ä™ªcIµ£G-ºÃÛtúÌÒå±dçÈ{Î°?¼Œ[%pö¬	2²7)5õn‹½íôâİ”xÓHxv<¡¬çüTèg5:ë¼Í{ı'~ÆWæ
+<3ÒíÒ>¤e¢€>ÜÍù™‡V»çÖ*aÊk)ÕÙÃıßh{şŸÃß¢šÊş1…]õROÃÍ)»§¶qn6¼c[‹xh!ĞâÇèTœşÌånY+_vûØ¬è{‘f!©&=Şùyª2 •EşMCO¦^H†04I…k=	9}I¾¨™£AÖÚ"›˜ÍÔÿhF‰dµPöa¬;¤óE0T*`@rªÑm
+S­ÆœQG5dN §c§¹ åeÔìµñ5ûœ]HBÊÅv“Og/Çúp/QÃÃ‚²núš;Káz¿UË8Yíø§•8fyÙXõ¯-s>kğ<·ìÂ»ÀdÚöSµZìî:òÏ™¬–›Z¨µ½ºÛî6-ŞSÿPÈ×çB¡	ÄËR[ğ­Ë]EÜ€‚«ƒ
+ğÆšá¯Ù+@iG*”¤!ˆY~	{+pz¤†èùƒÌ%Ñóã_kU\óî­”«Éiˆ±|I/\YíçÍß®¨áLip­ØêÓåƒ‚ºK¢°¦kLcŸ¾œ7¡;Ê­´áGæõ^ø¦(X	j‘µ†ÏZ«ÛHµÄw!w†…åa.¬ãê$¯]>V±pÑÙ@Ğ+³CffïGCK”dxáá
+¡“|¨SĞ’ÍŞ¿DiÏ3¯=â¾Ë­Ÿš½£¾–ñBãånİ¸–È±`Êêv}ãF@—‡ÌŒ¼ÛE xE`il~lÊ‘‡ÕH¿~ÚMØÁ[I²%¼@‡e›YÚ°vîs İ¨ïƒ½¾LnÍœé)µÚSN‚Æ±;æN½¾’â1ãp:IØ»Ÿñ+X9—¿3ÒRÿ”~¸;­SÉş'pñ8×eTê_tÉ&N•¥š4|šØªÍ>ª¸s¡Xj3¾¯fL×÷á¥Ñ@¯Ç±üYŞìÿO§Ÿ 3I&à©W¤a‰:C¸7)´”»Z·NÔÈåGo•È’c9ŠöÈÜØŠ&«,$	+*Ÿ<[gXI¤é6`p~Ê?>ñ|÷X »è¤*ßQÁT ¢+av}ïßÙ%>H…0¦RE}
+¯ fûŞWP•[ò§Ìr@		šĞ$zoRÛäœîú¾ü‘˜o¡€@\ X¦£í/X=˜X4'a4²šËÑiNI2uÅ1`Îêy`jñëJÌ×¬¤z¿“øS¤Ù|‡åôÆ™¶ÄÇ"j´s;ìf?f¥/—¯Éº»gXqìJ¡çbÌ
+})‡¶Œ-ìŸ) ù¿Ş°J7å9Owxû‡a=é©cÚ\å·FÃ^º‹ÈRæ?&pVí¥»á@Mœ_bp[Œ0WüFçC„–ÁB³;5æp PÔ«~iÓ~0	Â|õ±\2L€w¨ytYó“¬—µGòMoÈ±Ôæİ–Àhêºªó÷BFçÇz™´:ıòê! x[lJB¨¼û®…µŞy_ÜQrÏ È¹Ò#mµêãup™I©^vq!q³Í$Áoà£€ä­fiÍ‚Ç3õO‡-­NH¢ĞN×ÈOÂ$è–âww&­U×u æÿÊéø¦5/ $ !TyqÁD÷÷¦CS„ê6V$ôå[˜eèÈƒµ‰¦š~o@ø–„º§ìçN¸ùÄ}eräò‰KÕbÍƒ¸Y†MÚ(¢$uıÒT¯Æ¬É°İÅ£†"eœGo#Óø¹	’‡ÃHi¨>¬¨aC‡Á?ÄÏ ØzŠwÂ©s¢ïÖUì\ˆ×˜½¯è>ú‹(·²®ËÄJ"ø‚="/½‹¯lÍñQ¢;§¡ôàViT!ÀH'ùğùÌ@DºçI7æ`a)Gä½ÌzÿkÌÄK¯^ËæÙş5˜D^7h³ãÚ+I Ø-°Jâè_cN¥˜ï×º‘¸—häCóÎèiöÄê/Á£²ï-^†Nn‚|N"PuÆAq×:ÏxPv@·ù2/eQn³B€°d$Rì¦ÎB‹8ß¨úçC,8ÄÃ'<õÚƒ09¤:­GÄÆ5ÿUşŒÎOÆbC|Üh¿=gÕÍçPˆXì¬,58¯ˆ£‰¶ñR„>²-ß¥ “İïÒ¦JÙh“­éR2vS)QE¶ŞSmkvU+iñA4k¼sÅ¦«(¯¯¨Ÿ¿Ó¾£—½É2÷[klGœgöZ€º}ƒ„\ûæèñ7jD–\§Dï»ôÄº+0ì»D0°ñR/š³£ş"¡Å(êÏ Ä%EÛ
+0û$•³ç=(*4¢ªkáúD_üØ¨à´òGØ‰4fA1¾.«³ ]ãh×K
+¾¼géİ>íÑöÏ†4‚–ù-cOÜÜ¬—Ğ;çƒ¼PC‹‹ÏßÍXå¯zÕy9“êjˆ$2‚Q\lÖIÿXü ïX»mÎT]{“Ã¤Òc1+˜§×
+f-¡—y¢¼ëòÅl~3…1†˜ª=Äõ‘:»Ø éã¯ÎÌ[p7:¿9xÿ@Í`Lİ‡8[Ê‡”ø ù×¯ŸVãHàAfÖ
+™%60qF¸äğ¶QR´ÿÒNaßs‹İ?aƒ‡êíÊ2f­ı-yèö¨RùÍp75x²{fëÑIdŸæ¹}i†Ôå·MÇ²lÜåÒGŠ5QMÁ*ò#÷—Ga‰m:ZëÏv*.¤W'UÎ‚MQÄO”°ƒŠ£¿2j…x}é’@‘¥7¥49˜hWs;ë¦¦f÷ü©İU@d"Àö/2\>}!Ëw´k~ŒA¡Êq:Zy­JÒÀÕo°Zˆ{EÕ‡İ¡Jo [1‘(b÷E?ÑÛå`ä™s
+sƒë@ââFHó&ˆñ]¼Ñ‡ŠI± ]İÏ«-˜í«{R8†°¾*ƒÏş‘=¦|zb÷cø‚iyı±ú§ÚÙæwüåúú4‚*s¾Ìİm¹$µñKo¡|¦4új ½©WSn	‚;‚}¦qúÑü9¹U![@Ó]ğ¿Í:ÓSs.`}b/=N;gµµ[À•/ãÚÀ¢+í#49Eì¾9_NÿU\«º`cYe×Ô$‰ÀP"è5%R—ŠĞ5ê+_\AÓ0"u'Ïtt?½C¹)· [–òg? æ¼ ãPîFx>+q³6GlpA]ùÉñ>¸êX³Œ×úı Zó%ü*»o3.3éú» êÉs^¾^Ö{í×NTÃ?aŠÿşxÎ6,ï¢áå•Ë¸:ú-ÒiÀçIÊ$W5oÿóU@|ÈHáa:yèŞK3OJà%pa‘ëe¿5vâ¼Ÿ  ©®°»ÇïR)ôsV“Õ|˜œ6öÓ_Í3$rpÉ¤ßğ;u2µÅ¼y¦¹-šèÖ¹¹w’|€ˆÔƒ‘7ÈÈ¹A¯çùÉºDŠH&¥´#Î—SÌÌlºeÛƒx;	Ï‹oC“²*@®¢ª7WÂ«ÄRÄË¿­ ­ $ĞO}u&€•(uLìÊ/­¬©LV©êéPúÕ0îKŸqGA¶ch‰ÁêÈ\«Èÿ€´°=ÜÛJ¹‘WœÈXÖ»“Doİ#Öé ì÷¹LDE)µÒj~?¢›3ŒåßMTgoÂŠ.×üÇ¡N./suÉ¦@7¡NXšÀWµ?óØE÷!÷ ”Û}@Ãf2dsÓ´tıõ(‰ƒ§ˆ™Q,[–­d>ôg¦ƒT»¯IL†Âşš²R—§t›`¬ç:şîû–Üê:¼uÛgUş®\”@
+AÍûÍòÚ:=J‡<sã8&;‚ÁÇr¼ú¶éscÍ»ÌËÖDáHæOµ=û+Ô©•…‹Åò˜ømJmñ7¹5¤vˆ>ò-Nvü¡›QµJÄNØÁ&ûGÁ„FÊ³à³ù¦SqÑßÓn©´
+rE4÷*cãQé‹¥ø@0—´j“´»¥ä ûÎ<l®è	Nˆô¤÷ğŒ&ADºy#²A™­kûæén‹½Ñ)©ÔĞºX³àk³LB‘¿"™Û·`:pŞ-‹±W,‹#.ŠyĞí— íL 3[O–¨»ts(N@Ò8HË˜H=~Ì;>–İÇ†@ù®’Ú%OX²ç;øÏRêpGÊƒJQék{,6(éz«áúKõÊá\Z×ÉqTÍ¬Ş`SÊ¶˜CÉ·Ç6+3-•Ş„'†¨O1bË“ËÁ«|áŞU…“?Ÿ-˜wÄ»ç`|7JÄäÊùŒ%u=Ç¨lèTİ+–5.k˜WáÌ4AZçÖ
+•è+Ú¡aæL…«y¦ÎÖÃïûljÆvuñg¨—?–\~L[ÈôOè©·•SÛËá@nÌ0?BÓ±{G¤Z&´ıl7ŸJè =ÿÚ†—©kKŞC!9 ;”Gš¦÷7½¼¨²`™¿Ë4¤é)Ö·âåev²Ë»R†ú¶.îaâÑKˆİ•“VM?¢uXÒU¶›<z3>8¯Ğô»UõK)~;‚ @7”ÊæåìPT?8¤ˆ8	;¢"Ó‘êÁıÇéêÔIu^0æú÷a­ä Ï¨ôn/&õğåËº6¦Êÿk÷Ùr¹‘|µSYYëˆ»E¤s4‰ëÂD=‰|8.µiÏ#^Ç•lÆ!Œ™’cu‚¢bÂ¯.¥t¬(ÈÅõÁ-H×kMWş“ƒøs´=ŞıÜ—ÅÒN–;Ş oáh™gRD%Ì  gœ0ù£õ±³4dæ#œ9cÑèG”şsY’\Û’âAÔó0?Q”â.¦)ò[ñ£$™T‹vÍñÄÏ5öÙ£ÜîU¤-¨fü´¯±D«^İj+;AÉh@fDÛ[İ>“Á¹ç¶ó‡ä— oP,=áê®İ`ÕŠdµdV=>C_q9Í…€û?Ú VÊC„¯˜*ò7)}N¢¼ıíı<Qb)³€şV
+&hù®ÃÔMÍ—ô¬z¡À_Òu¼^İa-„n2sÂf–¶3bë!bÉª<ÖU¢9Ã97Ø3 |üUİ¾‘öc˜qßC¨¦j‹­Å6†”ÌOêê	¤¦ê»¹îjËÍ|ÁU~—şgw.üÌLGk0o›Ä,)28\)®“~»ù1®G&”¢8ÕÂğ¶‹CC™\ËıŒ^˜ç–+Èöùre´wšæ7i4¡Ç.«<dGï!´Ôy&ÿr’%Ñ²³p“ı3E*N¿‹Zó| ¨¡şCÔ.á¥FÃª¯ sX6Ö)¯Ej†—R/šœÄû½¬pâ'U¼µ$cLè‚àßÄÀlÆ‚|}[ÄØí<uïtbÉ›Ô?ˆD'1u®'kld‹Ü¢}9[0‘„2T^6‹@ÿR1
+eÖ1¿}¬¼~ÜúSÿQÀĞÜu|‘k‘5âğµ ¸ e<«n­‚ì`ØFïw7"Ì·.Ôò[6ö#…¨nß¬VˆŞq¡¡q.FÕ Ê\ÅYB“"è§¡MK9@J®—|8(b1lğ†q“](±Ö•®Õ¥NVExë¢T‡rªÇ­ô¤½ëI&XL9³ôWÍ›Fô…·œ|gq*cÌ½lT¥Ñ¡G8ó«¶[˜1úéOßí‰B²ë`†#3gŒòtv*â8j=A‹ıµÀ
+V4‰_³¬Ÿú~ìÈtza›§b%mZï´ÎP²¥àpA¾»<-bª…2<tšæ’¡Õ*óé°0:˜T(@VAáô[úŞğ	‘.ú×~éÑ$_?áåáTD>­,	5´ŸM–¦}PVõœmÅ±%£Ì˜KRdÚÀ JkŠ·—WÕÕ¶Ù¿Ï@Ğ€›÷#»(p‚Ä,nZÇ=d|"0°^s¾‘¶õjúz®zujÎ>e?œ4q1ü˜±±|Eo:îÑİ¥ŠG²æ:ŸÃè(LsK²X­] Òh¹š±òS¯.áŞ r¬ºƒ¶_´)3µÜ5ãäœ³ï	«¸bíâ”îúç2`ù Ø=±Ç£oİ[CöÔáöqî˜‰ÊR„:¾ùÃ|r.„<­øÃ‰l‘{)ÉŒğÚ‚Ø¹*}Ã]n3åpğ ZÍeÙpPDQ“»ÇeSb
+—@–ÓsÄlv#’¨É¢¬¼î¾c}ç‡:Xå$áğ™¼l3™ĞÚEf–ú–²«GHh’=SÉXety¹aøcª§' gTÀ{5ãW_Ëã%KµÿZŞâ±º8FÉõÖÅp¹#$õ¥m\|X­ü¾•S¤ ¹§ÆøÉo÷™±û•ù¥«ããéµ7øÅ“ªé'ˆ­BÍî?¼Jq´’Íª19(˜ÈŠÂ®|¨ûÆDt3ÚÅ²tNÎ=n¥èN¢Ğ§Tß QóòĞ¡©†e1Mï:æ6ç!»¼v”ù<ù¤EŒ‹üô´¹ 2	~ğíÓÅkF©æ”Å“ÉFK*új«´¨İ"ø<uÀÏé»ö©¡AO«]İÀ<;O±h=´ãé”ûn0æ¦ÁXª°jŞã¥ÿãõİ÷XZõ`ïb¤'›Sôá‡ÿáæçĞzs”­G÷â!¡}°âNÏ~øQëtFÏÈO	é„Ó«ÃÍ;Í1j 6•Œß#¡¶Ó—JëÓŒ›IˆØ­İ–} “…÷®/oÈ›ñú(rg×â	†óljG$•³%yá’£1Aá¾	³‘TpFÓ·D‚æ*Ç¼]GqF‰dIÛ-xó„Ê’¨ÖÈskÖQMõ“9Ì	‚:8­E¥U0#§s!s1ôˆ÷Ü<šÇè^[WAfâ àèd6Åz&úçŸGÍéö%¶âf>¥{~å/²,¹Ó‘€°/u«ÀXĞaÜ(­†W“9;¬jºĞ]Å„÷é ,xÿíwö¼)nØnûs4(ìmr!jq‹¹L2ÁËÜ¤DÅ#ú^¡358¥¡©b—¯aGÌÁ‘¶²äL²E¾I‹ÈÅÍ¢6¦7i1°¦ú.ğ"‹?»«”×,
+ªşo±"=ğ€dåüäH¾ëö‰.[›,™s¥ÉÑµzf?şÖÈÕØcšıŞiqpUØ£D¿Ò(~üÛl)zF5½Ì2Mä÷A€ÎCi¤M~z^9µFÉVÍğë™7d2uÀ²`¦5Xå‡®²Ÿœw_I[ÅW 5Æø…ìßÁÇª×“YS?Õ£Ë++i+€xŠ|~ô'‹änwUÒŞìU‰şkæ÷Ğ…¢»˜ünTï_q¿såÒ=¼æ`¦ŒkÆcôĞÅ†Íj”!UTKæo©ÔBc‘*ËA-Œ{V0&{*˜Õè§4Õ´p‰Ï3^%U1¦Ã{¥ûàÿ~Du«Ú±™]häÕ¹çûòƒzÂÑÛ˜æï745ãZz_ƒ!˜f„m Sreª£ĞÀódéIuâN]‹
+eêŞIZ‰±ÿ… Tâ¤F6sµïı»06¯dï­+û;¸Oğ·àF¼Îåíò³z’›i²“…A²üÔL¥/]#kVëè52†ëªÇV¸|Ï¤–öí\YÂ¬|=[™—€³øË:}‹:ğêçßŠVi¾ûç*Ğ-XPF‘Öñ…OÊƒ{ñ$ıczâƒ÷ğç(R1†N€ÁhêN¡X^ÊÎûaõRoÌ&ƒ(ğf‹["TkË,Ì;€—åyÙ¦ùS	dÏc~š´Xgáäj2ÃŞÕé÷½ÂÚ\d"É	pq›Ë9T£†S„ÈU®ß‡lÑíF, ÿ·¦srewW¥KØ]wÚ#ªQQÍg´jTkìĞMl;h?•Ó6±ú(õªÓ“‘‹s:ªª_˜9·ş×
+˜8:×Úb5¤0}v‚¶Ë†}.hw#cÍ.O.òêŒ¸Y~ßEÒß/³Ò÷™÷6ÛF#A»}gû†ò—²¶F3:M$GbKa¿©^éÍA<OÎ•ã-–·¥õ0Ê±õ [Î:íŸ©õšÆ'µ]÷·Ù’|ú–óµøÄµêˆ3—÷Dÿ.‚¦vd—²R”Ù%};5²`ùöşv”EvdÅkÿùGÿ\´{±³QD—ÆZ„oG¢Mšq©ÿ¾¬\ùâø¹˜=k¦À›Úî'‡©àıc_ğI¸¨ûi6å2,Ø[û¼cŸÕfç-›7#ÑfÇ8³Dk½ˆâ9…ã¬YÁAnwüîãåêÛ,{ªs=dêètmÛã^“©ã<¤“$X“¶MğDNĞÆGş!]ËlÔnüVúüôˆÓSëÉ1 [«„QÍu§Zêz)°<Õºvªog·ûÿT¢DÚtœI=‡gŞı­¼9Ãı¶İìğLƒ`[À/zùfÎDeÑû5Ü‡^‚ÆUíªÑÒÇ¾ºx‘o‹î}ÛHÀäÿ¨¨™Áa}9ˆBİÙp]š	¨ĞhLk·ÎµÌ±Xió|1¤ @î„ì¹æ’Ï«üJ2Èø|ä¹ÅKTiE`u{3½>Yÿ;DüÉvîW,‰¼ûI¬/Eøƒ¤g½®BÔû½À?™)v\U‚øjcãSùs"~¢i"}ğÀ—¸eT@u4á×)· ıZ8«ğ‚EŞ…h£d’=‰RßTbhÃiá©BO¥Â ¡n·®õ³äË˜Ø&Ñ‘Ï)cõ6{©*Në•j¸Ø¥¼tÉ:˜}5´²¬ÇĞPä¦¸B=©˜â•“ú7Üô€^u:ÛµØïF?Z9›gVrYöUMû¼Nó¦16EÍ±ƒwJ³Šà/e§æAÚQŒ:xÇPú‘Lj§­÷ıôÁÑƒôzgz,0m‡›o‘”µNšÓ,TYä©-™ÆÌ	
+¢So½|–qrˆZÓ¹·J	¬a
+ılÎÉ¢¹•€ziş¡æåşÓÈ©Œ^EiğñáMd¤ÌgK³Ÿ½·lEIÀ'v¼ı QÚg¢+ÙuZ- ß£Ûk”•Vº„¥µxî"+l	ÅÒÜÛ&}¿2ÑÀ³d^ˆ[@·‰nxx#!w‹)mæ}4=äC© oa„¸ìğú†-QFù*’ğ¬Õ…°s­!Êmh:I™±ÊŸC…1ÔØE}½Avˆ±!Ôk‰ãu)[*{lò»3ö<[¿ªÉËg¬¶şĞ?ÊµÓªÿ6Äì-ß^Ê¿¬ÿ­Ó1¡¡ŸDóúLàI£6J·!òÃwƒ¥Ò3cfFÆJÁwòn\y™}ëîr+¤M¶·Ô=ı^;'ÏüÙQÜC(pe£§‰„óıhªÖMVÉ7ï¦6ëü¯š|f·#ízHå½IVQyTgBˆ¥.>zy€sTX¨T"CqhwkIM|ï×ğI<‘z¼÷jŞÜP Có8 qLF±âmÌ—Y~0Q\4sûÖ¦7êZ‰43V’8„1#÷›f.8 ÑL€şÅ4Á€¬¼B\z]i³òàE°¯^R4ZZ TñiçLËn	®àÅØŸè^’4„{kRwÇæ •ÂÇr…|J¿n ~©[ò“_”J€_jÚ¼F)F`Ú~İ=‘ğå*ÆJØ¯ˆĞ¼†¼1^¾	Êw×¦ËĞ™C‡‹@ºÏ$òßwŠÃµ˜gÏÁg÷e§D­Å}˜7‹.èòyŸf}	¯á.BŞR'ÏÏ~{ ‰Ö’!„»`ìˆ?k¤ŞrÛ
+àöÑì¸nêLT05[1½—0ƒõ—%›ìÚ,Á—İ…/›ÕÆsZñ\ï·zŸ«ÏYâİ{$ åüûaúmGÀµÜG9½2ô—VdPŸòG
+(ÓÓ” î"æÖT¹b4à›íøJ–ÓYÿmÈyßÔ±7a0uCïHš ñ„[ciÎöÙ!„¥1êu³ï|ËHÿfÂ/6@!dúúRÂ_ G¤"ø6ùv®Şˆ›åó?Ü§Ü©Š…‘?¢a£ç5d³s5Nˆ"­æJgrLG9š€c¢ÈÚ´›üşcrßà«§¤h°,Ö9ŠğgnA[¡ü,N3 ^3¢8ß‰Ã'Àú’²uşöpÊ¿¸Yz‹ƒcõÖ°B^Ô{Ò•±ê•³ö»náHŞ‹ ¢Uv1¿õÖ2«Ë¾ã¨–H›§OWÊ~¸ŠZ]È‹`C¡³ŠÀ¶í‹E“û Ií'Ø‹ÆÁj­ı²9z3ÍÏa8Ó=ÄĞJ¾z$(TX AÛ“ÿl«¹å¾W¦¿çİyÑ´ğ¯2àXÓHÑ`7®×¥İ+¨ù¡xÈ©Hjï%3]®äÄÇ˜4ë}Cí8™i.áç…]:Ş±ìKÎ“…zººVoˆ/ aE„#xeÎAÇzn
+5‹ökPƒp¦F—Uíú’€¶A$óøõ•yUöÖ¯ı³Ão$€4µ^ÚzÄõGä¡-¤ŒbÇA3OVsĞzÿÈâ¡ˆ¢¬«pĞë$&şµÖû‡Ş&¡xñ‹ùÊ£¯ñŒmg±à=»5ÌVªÄ[(ZÒ¥7BØMi’vÓÑô"[‚K¼‡ôÃSROÀüCâ{º²zwbf©ñ%À‡¿©÷?üà¢MkK—»rqÍë#úÊïéªÀeÁ¿ô½÷	‚c¤ÚDp;\ú“[oßï…Ff	çŠ©J[ÛÓ›… "å“_8 JIâtyUÑÑôÖ"Æ{qğÔªxªË$ĞÈV©¥ªk#>)öGRÇ.ÓàÕS¸p@	¨4{Õ´€¦ŠùŸ—ÜåşîQštg'ÂS°Xcc–^Šö:“íÄRæÓçîøN©¦O_i•O[TÛ±A@2u=‚" ¼Gn{d±yWèëË+E˜à•ª„°wUAé4†–èB«{9 r1A¡õ¢8
+ˆÒÅyÉì“«™ÍîF<­Ú:uÄ}4ö(ğ>iNØàózÍëÛTfÊq 0ÑÊFO–Üò3_t÷ıá5[McuQË‡šBåm‚·Y•\T”åÿ:3ÚB14› O¢s_}Àc=ë2>\‡ŠÎFÓQÖ—`	n¿'2ÜU+N2[´í<¼¢ênó3—ÀºÉßC²\ H»…=}óÖ…ƒ¼;‹\>±z›³@l×eğjx03óñêä’Aª‚-7¢ï ¸ŒCÙ/ìŠL2ï;$ø˜0å£Ÿ_SF ’MotiÆÒF$%í¡ÜW´\Šœ&Åµ¢”‹Æ§ç•R–àá²Ö¶†IóÓµÄ|ö‰…V[µtˆkaÜ±÷¥;’Z¨"ˆ]ßÍÇc
+™à1â¤ôXÔ…mó˜_*eÂ[®©ğ]‹äñ[_›LÖ†E:¥l†½0Vb¼VÑûNI! û$ÿövbºÇ…ÙŞg(›D`5û¨ZmêÍBá~µ»\ú¢nğ<—ÿÑpuøÊ0½¼q.0NW"M±A<»mòw.–­7Yù5,•;W<‚ÜW9Ìş
+ÃÉ”i¶\ØãLåè®5¢Ê—³«ÌîÆwäÄ•¬„Ã¿ì¿/~>€ç4–«ãşVUİŸs¤DœR‡ ’xA‰†RÜĞ…£^]€Ä®¯úøi¨"*Núñ©Ñè"¾GPæfvlêã=aßó?l"ËĞ@ZtZ¨'m­Âs£®2ö?®ˆkO=N_'¼_ù/”Õ{ï<jÛc”Õ¤»»£›PÈ£µHHEÖ$ßØ‹\·w>Ä#‹è)K£
+;7(”õE<¬'¡óŞ,¯XF[ZG‘ó¤çë†9›âêÓs•ƒüÎÊ
+‚JZ00£û¢ÁSg[£
+n'ŒJ¬¤›(àÊŸ»Íh“ŠPUBÓñR‡‰­XõÇ{	
+œ÷û9ªe9ö7bUÃ‹èÔó”çiMŠš”m…&ã‚œ£m¯I~Ÿıx–z·w-;¯M˜ã’ fiíièù;DÄ—'gÛ%Ãj;E¡óuM&U¬BI¯Íi¸swû‡¡ã¯oòÓø8pKë·q7º¢UØ|—î«ÓÂÌ5ØÍH°}¦X/~²Ê¡/6½' OŠ[iê©åÇ´ÚttáPğÁğ	¿Wî‘^xÖxß½*ò¯o.ÀZ8ÔãµÄšW¦·Ò=YAbj‚3§áúS”f®5;¸S5©óKÄ¯a˜&|aÊ÷<]Ë¼eûS½JêñuíâáAµİE¸TJ¡öÄjX\34ÖX#¡ªì”9FÊ"ı´ªö^ÎÒ’6„Ïê0Ø’û,ÙÏª<[ê%‚)s|g>Löâ uøş)Q•·=¬&|¹³™AÏXÀª S*WK~Á
+m—ër^€´óje–ş"ñaèÁ*Mr&®JıÌ	w‹ËŠ@ëÓô1'Ñ»ts ‡Ù€p0"¦iÛ#ÀÉ”Ä`ª½„æ` ÆfOÖ‰SY>ÇÂ¸3(çÓ¾£3ås7E†Ñ¼Fe	wí¨îå±ºW÷¥õË®}9³ÌJ¹ïó¿½\µªLœ;¾~±S†NÖ‹È|+…E)Û‰“Ühj‚(ĞÃË‘ÒFÎÈÍ)$	]r…ò(øI.nŸ/Æ8!ÀÎÇşX{Xás™‚ËKåğ'„—¨Wóââ1¦tT¤¼ç“3ÍE•übR½UœÈ––ºFÔá¯I~7ò¬ï¶z¨³¨?Y(šiAöq-š§ˆÃSNÙî³Ê¸ıÈ;c‡Ğr§ar«{ç¾Kÿ/eDÕš=lã®?\GuNK«g~•-Zù1A—ÆS~§DI°2÷ÑÇ@·4‹¼Ífx¬^¬½ìXzÚJ¾HÏ™Ë½ĞĞiæ¢RĞÍ¸‰ëlUIÅÍïó9›´Ê§d(‚©ä:>;~©å4áõÃğ¿Wì¼0qól_Üø¬o_˜(üE¢âşåP6ãUy
+tDxÈu—¢Ş¼£¿~‚…ü2ŸI-½µ³zİ}ÍÖ@s“B•)†ÔE}q´ÇƒŒ¿omĞ²;‰l]µ(dÑ““Ã–E¥FÜ=-¹H¨}ç¨ëøÿŒtµ…İ]o[«k8˜À¬7éş\…ÃµĞNĞéàòdw"@t¢ÛWûÆ§q%¢ç\Œá±¬XGšKDT®ô¼)|<J¿ &y°½k®ò)ïÂ=ÒçÅÄu¬$Ë¸¯Œ÷ªá¿úûÕÈç×‰– h|ˆ³¢vÑej7‹]×¸_âRz%ûÀBµğ\_‡‘ ê‰jæ¿d-Iˆ‹ù©·Ñ¯¶>ÂErNVd´F¾1s8Õxwn¤x…>šWÉZcuãæ­V½Ù”¦Ó<Ğğ¨ô(DîyÖÎJ 'ôKã,$O¼DÏÄ®ŸÔcó˜X¾5ïcxc¥°²j"UpØëÿØlº½ó:uİ+‚Á‹¤j8¤?Ú k\‚„œ•$f±¨¼Á‚ôïÃı|+8™›•PKv¦h^¼™ï1¨d°±¯›”„KáHéíkÿÃ¾Åò¼|Õºş½ÅŸP&7ø{9D@³ú1™°UæN\Fÿ¤AZè”(4º~™Å0oç³	ƒ`±½Ø4ÓL-­SË`Rdä’0¦¡´Â¡Ã›ûò¢¢ıÜeNŸHBVÓ"I˜¹ÙJ«¢¤,³uÓuF±³$0Êê”KZ^ezÄX²ÑW!Á.š«YÇò¿V ,)h‹€}-—Æù<“‹°û9±=ú­"nKwådúª(M+~©Ù¾¤·z%%,ÉÎºYb¼‘äoÖl—EhVïdHT¨2Ö¤ÄóĞÈd@"ì–ïŞKî‚$€ñMJ%ƒ	Ï°Ï\,upö™èôs¶†Ûk>ÔQXŠ{g#±`ä’Ó*d6)5²JSK×4íõİßŸãZ{GÈl|³ª˜i$àL%±B9y=mi¦x2ŒöN'Àıj¦Ò‰€™*Ò¯Ï%ò<äSÕm1JÅOÓ›i+ƒ&EI•`³§9Èômy(Ÿ=ã‹‚ ;‡Èn1|<r˜ÆP‚~{›u€l2ÔvÒè—¼““šTOğè môßz@Mµ&h±ĞUƒ±V`l²Œõ~pÁDŸÂã>é¢‚]QP	ÌmğÉ®´ÿ‘ï±Ú=ôiÓYÄÄ $úW›/'ñqG{XÌv÷³W~3r¥O›œöå(yD®ÓŸÍÀ·7G‡
+jÆÑŞÍ¥<Ş%Á328k€¸®X©ãª'ÿbRÈäØW)!uK\í–œEï¿‰ÿ¸ì®¥îø@ãhrà^òç ÂòêôŞt=RGËÉÁ/ìÓ«r#ê¸´b¸/$•q`³çÌ6ó†_û—…ŞÎÜµh­†v¬Œoã®A<’hh¹vŠÿ¥§‰ïY*İä¦ø !'a’Ê¦ğf·ß(b˜uØy:÷3^#Uu9]_»=³† ¯.cª¿¡”Æ²JwK‡¸åÁ9ÒB²ÃÎ9y) •©Îƒ©UÈìLjIÒF“>ó‰z€dsÇ“½C$bv^¨Û×Dü¦e°3ª²Ù´¶çôÏ ¼Äƒ:ßˆFÎF%ïáôŠç”Î8fÅ Í“úFL¿ˆÚÛY8n®c¢Fæz£í"b4á›du ˜ªtÂæÍ<ebcˆóUL¤Y2”=–ö0æSŠ*³ãìõGÔÀÆØõSÖl¸êsyÒİ)ï”‡<¿ğ—/šŒzGD€-±üÊí´=3gKÙÿz;¼OvuŞÑpşDº´ûY/ìæöÆQØÚ{ëehµts•¤ }Z_¸££d¼÷Z¨Ø•F…}2µWyxÈ¨Ä`Âø1Xüİ÷+ï$y$^lbîÈèeqÆGt™S€°§Ã?€×„¬ğ 
+¤¸PÖ\n5#¦øCZceæÂêÓ¸;À2õ€'XMİˆÑyÄzf
+LĞ5%"J°xì}ƒš˜îĞ#LafIeš {÷zŸNÆ=¯`k¿_HIŞvšZ˜¹%~×Øy·(?rXR]÷Â4Ì$`ZuåRvGÆvÄ'@ûçIw£u™·1¦Ğı·™š–nÜ.W×cH3îFv•)Bd×%l’úa4é‹àÈÆ&fßŸ×¯-¢f¤„}CÅÒ¿}¯ü"k$1‘ÁO˜ëQ•î;S¨=Ü*z[²´tWÔl¹ª¼böİ0P>C[Ò–ÕÃn–#u”‚/¥Òé¼³€‰×›[ ÛÈW•¦ú2 m×ÜÈì’c˜ê4l4¥‰Õ ¶åøõÑ<€í¦ÜC0Ì%¹òå·©¸{Xx«¨ µS5<ş{ŒümÕ„ë4Ğğ¢|è¼ØB8ÓéØıÚŒ¼˜E eáK|áñ8b/÷RÉ¨°qûÖÅ¸ÆÀ!hÉáŸde–F=ÓŒM–Á†öíID–¯?#3õ„>Èz_ı$mi”>mBÁ"¬M*ú¨rïê•£¿[½fıù¹{¿ÚÕ1Ï{drA&‚x»»Ás Dœ¹½i4ró,æ#X¡?ŠU0?\6Ó	ùKÁ.N©Î©+ù·eÈÈ6Gnç*R¢LëõÑ9ÿÕèT„ƒÜ;…fsÍß;œÕ-îSxË~dÒRˆBm×è6\Lz¾4 *ïùvtjNJAÎ\–2d+ˆ|e{±P³å>ª£a~­®—Ê$ò0UÖºØ…ëØ¸â°UEÓ:hÃÂ„šÙ8L®òz8°h€Y~×A[²ç4jSµËœó34v-”†B#%x0è„vQ:îŠäò*‚Õoú-†¯Voß)|–Fğ‰Ù^õÀş Ì	1B˜İUS£w`¯àYY]æ‹™†q°Oãl²­b^8§LX Æ¶¯íØa8ªJÑh|î/'ˆÇäó€ÌU‡uú«»ÿ¨°ÇÙ Ùô+åöÜ?ÓkëØÀÊd¦Ô×&è•^vÿ_µK”dHLâİ9×ôå¶‡a<´eŠíÜÓ5)ÏgÈ¡ GÔfIäb2G¥‘m¹ 46Ú6¬–<Î¾áÛ±âeÑûÇ¥7&˜wå–È~-Æ¤Çâô‘
+5ÌÅ7Y‘ª˜Ïğ®Bg¿P|‘2œŸo7Ğùd¥‹Eğ]%?øJ·Üİ³§UîL1•"c&ûû\Ç©±)-I k„‘¤ˆnáw·ÿşÀAÃÙ7—˜%33ÌÏO§hIü;s?$Ç£ÎpÈ&’Ñók‚â)¿ªÔ~æq ïLeÔ—Â¸nHvİ)R¯„/a¡™Õ<éçãŸãT7é.cä—Kü„+#£i	4ÖwGÓÿ­~²kÀ×%)Î‘Ó¬??G»Á¨+×½e}ïÇÁtØL…XûÈøÙÌdçbïqşúoÇæO¶Xıâ•­ÇhÉql'÷•”õ™õ&æööá}IË¾;hgTËŞ9ğ\b¿Ïc8r‡;†Í˜<aæÃgD>¸ÎZÂÓ4\Àœ˜GdH'¤ó’è1ÇÃÊCŒÑ;*„Põ%MRÕK÷ÀH‚E„o‚§Ñï5Ò¤0ºp¯ÓäŸ98Ä;fé˜‰aÜ™x®ã&¨mpòÒ„Ê¦F–Hî
+ò‹ù Ù‹Ğ}Ş²Ï¨É9LŸÊ$±7^ÜØxüØ—»óµv‹1Àô™±9v?L—8ÈN fŒé¡…É{QwÑJ:øDÓµ6š6öR0‘Ò¥´†±Ï”uX#†ŠœJÁK¾ 6\z½¤–ñ9©Œugı*ÉM9Zlt0(U²»lÆáå
+Û«ˆtNÙ¯ÂÄbëÏB›PÌBâFÍ*÷}8½©,¾¯-GÅ:;
+7¢hz¨(BSG%$jß»ÊŠ•¿qóRdíÂ®é«Hs;h®.	í³÷ÌjÔLŸÎñ
+(%W¶W`!(GLáe­Ò€º2ENo1¸/bGï¸8$ª¡£K„_n¡Ñ	µéÓzÓ§ü×k_vİš
+¢¨-%–KfóÙ¯‰ÇçR èt«øTèèüå‘2,É0œú?@q<·­AĞñ»²¼!`—ÑŸ#Ê	½¡÷{ı’œôA_AUè¤ƒî9Û®¦Í×²Å„ËW6¦¨áîÆ±L¹xğÓ%à]ÃgMGë;r¨èaŠ‘7jq‹WTláÂ{¦Â‹0Ğ› ØlIKşPÄù@b2ÄBİMÀ%ğW^÷‘2
+K}Z5÷ÙBR{mtBºÎŠ81äå,Q‘Cn:ÆgyËƒ¨|SŞòãmp-™a¨É”öW.ª‘5ÿz@Í*!`³œí†@ædQP—füz»2Z^cjô=í>èÃíãä¨Ë’yrOòµ7<`IóöyZv°i—¦/I‘a?—?ª©p°q{ïvvÊ˜+@ZŞ"ºk¸À~{¾šyÁµŞs7Ï²vC/÷©I‰{õ›o%¤ŒÀÀ7*Jn£à¶ç‘p'®íoN`Ò™JáM¨cxZØ+ÿÈÔ1èì’)‹îè—è3¡Zd*øÚœ0$±ËŞ/Ûá•z[¼JÇÇTiBQë¹”xˆÒPúvÚ„ÂêaÂbV®½yb&à¿ŒËBI‹Ûö+ks -ÎïM:Äq²á—œú	ú4°»%‡J—†ÆNØu°áàjA\¸î½ı1;Ç5E=ç:K>«~BS4úgwp¯ÏÛH%E¼#P°2]‡%şuò*s?Ä@/O´DALı¸’(p§ºgÜi1ş-9ıù¶ÍÔoöˆ5‹×÷q‚?Ìd8Øq«ÉÓöíÍZªÄÇDXÏ¾®•´€‚”kÕÆfôû®QİRî>•®ğÑˆÛT“¯¹É&\¤M€NƒcDÉÑ˜Qµ1$ÙöÎ¦ó”ÅeßÈ5õ=µñGl‡9è˜ÈùiU>¸‰+dò;s„·İú*âånzÛ ,› ô‹Êªã¤Š\¶õàLdG¨RÍ:Ş ˆËôJo{c8Ó¥;–Vf şBJÿ¸Û‘ôölÿ«%+…Ç¨ŸªØï;\ú6¦5°½„÷Hmı9¸_ïR1òº-éq·Ê‚ÖÖ¾İõLO¯#ëHM6£Õ]¯î"86cáØ’„Gi<–Ÿ“\@ïäıİtk°
+,ÏŸP¬…òÓT÷òø¾š Áï¥m3ÓvV$¾¹IÎ“u¯,<PÙGÖŠ<#„J¨¡ÑOkh­
+‘f& ùÖ3âAtîzÿ!èì|…®©ĞL*&QeDNxúØz£¬åŸšS	èş¢ÖÏIgOY&&9À`MD¯Æ¥”~Lú´Á÷¨ä«ğ
+~ô÷šàr|¹=£É€6]VŸ‘Ä¶‰!òL€íSævèP·ÊYßf[íõr5|8ZnÊ^"‰¯A´ZäSïÇIgğ*-ô=‡Ğñ“ö;ÀÄëÂ^üS Gñ«V$“zæö=€:®ŒDäS4î]â¾=^kÁgåÖv¾’+;ÎˆÉkşG<ŞÓ‡JÖäª›SœÙÿıkfv²ÂŠßŠ±6Í¹B±`n“Å2ïŞ&HbLê¿tx.?8sÉ'SÄQj’RfD…BwA´İ>Cu×¨]òhñ H·È*ÜÓ¹ÍÀ›ËHq)SÜß<Ä¦¾¹#Dá,xó´µìy>ĞzåbÔ¿]ïËQ|¼ò4‚ÀM;=ûÍ(ıƒeí;´Ÿ‚lÙŸ…qà9§‡öpüp3è £fğã‹ğ›èlwÿ(îU0CwÉ~àª¡t­”CÛÀĞë2–ñ—&÷NÇÆ™$LÓİ²°0¨=v4Û‰6¬ıİ¼šª^Œ;”o2XÈu¬à½xÇ”|ù«ŞÁZúÄÄyÈf]ùÏb&7ÆµéœIi”2*ká;†ÍÜ@[vèæs„rÄÒ¹‹—<ÈUZµì#³Ä2ÌoFv¢Äæ‘LäzM-²Ë/R×r;T{VíU±­Í.F¶3Ñ<à7öÙÅ¦WTDÈÂfĞY½0Jö~Á!î»¢Y	´<W
+k÷è‡ÀÛï´úş™™â lg!&Qv½`i§n
+'‹Á$Ş­dY5“H•¾w†FAhû{ôx”ÊÃÆS´õ"Ë9²ÃZÉYÏíØj«d©KÕ{GÌ~Xƒ·sT˜&A’êâbHê½_ŒŒ:8$Ë¾©5(Ôàõ¼V¬0ÀÛê{ƒ¡ˆ†Úü_Ôµö„1®d¸4Œ¯€š˜A_Ãô›öµ .5ìÙëu«é0qv(éWÊG?™Œ8×…­¤hú´ÛÜD8ÂJf	|e{¾¡ûİAƒlCµ‹×8,¶	g1•îxWÛ°t*VîxƒjãÃ·Ë‹=‹PíJ×[O„™I©üío­'7¾ïl¯V·‚j-	ÛsáU™ µô«óRAbsZS f0L½ı*Ó ÊçQ$HÎdQúX†â1ÅX]ô‹—K|<`CÖj%n+ãóı:"#\ä¢"‚6Jq[µÜn^?eŒñõIvã?ï5ËÎØò©,ŸSHÆèr5ÿ[êf3  ¬°ÿr´›Ö:Ff_) ]ûíPÎ~h¢ª§·=)>¨QIŠx£6;ß7åeëà#,j%ı{y%qÙ¯ü«ˆgG:~4ä`j¸U¨ç1àïôC‡¦?8¨$òjß7R¡3ñÓ“0OJÚ¿1*ï¡¶A¯|…Š.=…Vé‡)	a×Áú|Ò-'Ü^î–#t¶@vj¯»Âİô9Ï-
+a'Êá$Z&¡$0€./Y<ÜÃ…ÈñÌ ú)ÂÒM(1Ï°¡¾ñy¬3K6¢mÅç‚Öv™6@$ûoÜQ×QÒªö:Ğğ§ò|c»c©Ç¯_X¯éˆ["'é¨qñ.¿· ,8¾	G)"ñ)¨ĞY[lFcÇ=Ò>kÅ87|›­ØF#&oÈÏÕRGpùç¿)=´6>ãµj"Ìh\áw^–×jµWê6î
+4U…ÊÏ–Ê…ñaT’+*$cà Ğ)‡îF‡‰›ı~ïˆıJ”=œœÊ6ô²óHu,•ï¢;F£)›-‹É÷åŞ©üKÔ&°©ÿ´Å|›ØtùUîGp†r…íïIA -hWÙ9O©U¾‹öKœ+¬™F]U”J6ä¡havâ†3
+§=+¤Îé½¾Ä|Ò÷.y¯S•às}ÿo‹í¤²©£c¯V¤jÿ±šlBôü¦,¢ã£ƒ‰ /¬µUGåñª°PÂÓR<ä?âuU Üèh'ä~©y%Ç˜ÌÉu$õõ±£í ¨]0p/~%MÛà¼.ÔmiPrAR¤\Ê²–
+Í¢eéô¥–¾GİÔœNV-Rî„p‘eZØ$GÒö»/@Ø˜«úgız;ËÄ›–JíÖˆ¨£úÕ¿Vc0;Ú¢²h·ÏÙw‹Ç'Fz+¨gù·!Tq7}d)*âßıı3"bú,<ã¸J«K^ó'ƒÁ¼éÖ3E;wŞ¡À¥ÿNş©Pôé!­jU5·ÉÓoÁ‘ŸeŸ”ÙöE§µ8à(åoÔS¢J½™t
+uÛh›…;Hæ2ËÖ™yfò¸ÙZ;EËrÿ:0Š³4Æ{ç‰Ô„/5N+3ïôyØëøyD¥shO;ƒî¤E—àØşÌ«3<	 %­ê^ïÍipå¹¢:'!µ‹T6fu5%Z7ZıI½´ôrÿ'C­ªLÍ©DWjúIæ'~§şíaQ±+—ä]+‘Ñtx“;Ä‡q«qI6‚¦•Ï`Fº6Ç[l@7¡}kİµÆ°´ĞœNØf¿àÃ.xGã¶4àÃåéŸ@^İØB‚rüãÓ{ˆ™ùÈŞÕT‚S~¢p¶¥'JÆÆó{sï\åò ¤”L.-,Å’¥-ü‹Ôïhäù$j%öğ]
+flşGÆù:õa:ÀBK;³[MĞãó«(°ÎZÅ¯şW®ú4oTÌG\ô1àH²5^Í"á0Åi°–’â,±Î/ÁëYèáœÍ¯óWü9¼Ç3Øn,›GyOÔ´³ ïÀŒ¸o9ˆÃÖ	ü³pc×¼[Lª\Ç\‰(E½H )¶>¸Du(Y…;xÂşÔÖnéÅÅIÙ.Š‰„ ®×ÜJ
+‡Á­;vç1•:s‚ƒ6öB¢ò=ÀOä
+ÀeÆÛh›¸ØÏğ/yÉX‰WDÏ‡ş^­á@|úˆ],pd£ÒôÆ]7{ÈƒY%?_Ÿú™:vÓ±H¸ Áû·ü¨Owƒ‹àç©O}FÙx¡ÂyL¨µôJqvàü–e§˜[€\æì.då…‘¶ 5ôàâÑ1Œ(øc”­zÔ8f´·×oZâƒ˜·ÿw±fŸ…WVuX¬ ¨°[ÛNQ>mTx“*–…¶„³`ü4$1&›~3¡Š/X“PÇKBİÍV.*g­ß}Â}Xù­˜×j6Ï*ÈgjC•·Ó	¤ÌZ¾ØYİßCƒ{â0	Ó8–ñ-›Ût£gŞ‡+Äñ´êxÒS÷t>à&³
+¦¯ƒ©§ Çı=y%mísePK6é:R“e›>A$íøHM4Ï"™­p
+/‚FI‡qï­¸ù›¶>0}RŸ—zÇY{“*"I˜~r[EÚDTğXáÛPwş–¹=7U³ûÓ·Ù\hºç£ÓÍ$Ã'5ôŠALµ÷.SÓµ.g¿éŒİêµàvŒıiÚ½˜0ÀØ³%¸½öU¨ã²k}ÃÀNÃş;<·’„M41E^,Ë¡!4ı¥dÖ´ùEiXPŸ8òuü%QQ4¡ş©^ßvUÖ ;!çû`Î2ğ…'l}ğËXmTİ«êã¬¦ÂGfÌ7ôv	¥1a“Íq”« ¯›ã±Ó$>ØFP$ªgÜcé‚å9¡D‹¡·¶(záıi€"+Út¾ ıPòò¥Õ³‘Xê{ƒÉXr³„}.•l˜Ågƒ–E€–7@/9ua©ê,ä•[a6˜³ßdp¥¼,Iã¯*•Ÿ‡ÄG¼Ïu™6f¬Ÿu%WÇC°/9ğÆLİ£/Î©C1£/H=öÌ˜š
+À˜ê¢6sRK‡={9±ÇÓZ˜Ÿú|­İQ@,Å±„’JßJÍõ}àt{Áh”î?·Ñ_s¢˜j
+nWÎG®Ô®ÕšÆX`#·¾·Y¯3„ã¹;‚ÿb_µzr»Ó½T³fl‚ŸÁÄ:Ÿ¹Z6Hó¨@I{Û²QÛ&#î£6€ÂˆëØc…Â
+üÑRˆ"£€¼pvbB"ı'^‚f¡Ô›¬UR˜İ	_bKA–¬¯rãG­ßÿ$‰†có—ö¸hÿHÆº/ÿå÷úçmÜ®¯©\ª’GHÃãQ6bÚbuçÒ½ZzÚ7-í4' iúşÀhùøÇN×¥–ôD*†¤÷~råL"÷qô<šzÒÆë«Á³v‚J½Èi¼ş~Géô!U^4 f1ÓKaU|h‹-Y3[´‘?Dpı‰PÂ€e¬±!Q®¸X¨PºW6€#“¶rı÷˜ì*|<Ê›4êz‘@êAâ ˜7æ¹¦QîéÓUKĞ;˜Øó$¿g°RÂáW[ìŸÑÃªï0S;\ÅZZg¾Å´\è³¥S4ú›Í™‰”BL¤z5Ú-9{Qa}Ú,ˆWãl¯+uFhóŸÒ:Ñ\ã>ÊVùñh’Rî(nî¢¹S©†YŒ‚FiõºlZŠLûÙŒš2kô}¡ÇõNu?¶3–XÕ©Ç’XÌ@²î£?¢•[y/%”ğ7°}©ªôtIY"1u§yØ½Ö|gÖåè{uã­v{²÷|$!{u½;ô „¡&¿ÄdƒC{4Èæ”¯òg¨3‘Uñ'ÒÄ`e&…	0e’)¹‘¯ªÏCñÇº%N4«jœwòV’ü˜ GHñ™J¦ÙÀ_¼˜p8ŞoF¸)™ŒşunA‚|;›Äˆ½Ûaã2íØâ\A ßğ|ÜÛq’QÁĞ(¼ÏIR bÙ7J×¨÷•£T“cî7ç7÷Š?§„ú/·Ò"tSBNÁØëbñÓnšyÚ@†Nò¾/Ÿ(¶‡ıÀ¤ ®2½¿æ"Ns0
+B¡aŒvºd$Ù.T-1— {f^ºêÉ.™bP$Ä 
+/ç¾vğŸàèPV¡bÎğ(9„ªªË5ÁRÚú(³Şà$èŠ±¸0`;Ré/{²>hÚFyñµ…vZ†ê•«Õû¡ôµ)=¹2ÃGltä/ğÀúÙßu6•ßŸ&{ÒgUq!ì¶¨ÿ¶m?VÏ¤]ŞÖ
+Ù	™YhlR²°¼¥&,Ãòú"5âqäsOÜpJ_üu-ÖÙ SSWiâã¾"lgĞNŞš°ÇŞ,. Núñ6K:pä.PâèªAÓûÇ¹«åf
+Ö&6ésEU‹b2ó5ÛÍğ¹9¶rk»§º6òL´‘ò¼¶ÑåAWûÌ^'RYÕøúÎ<ñÀ>µ—S{‹>ÒŸ[ûı¬Ç¤Æ×å¬-ÿ…o-?ZyW‡‚âTj¾T"Z½Uç¨ôÂkçöãcÅ;Ç$h­´ÏÂÊ>d:.ıw¢(ĞEúXS®°<ƒ,ôî…C²°'Ê1ï0mR÷?®t!²á5y‚únoTûS '_Êı‚ù×XàÅXwb±K{^“–ÜÎö4ºD•h¯:¥§Wwr{ë–ólœâ€[ó¤8&y‹#“v7‹X¦»`}Ûæt–Wm(°ƒÑs‹Ë„Í·*ñrMH^DğiŠ$¥Ø­šˆÒ0ŠL£síĞÆ†Å’äÃt¡z[ñ%¦ÆêÜÇŞÀÜø¶+61ŒßoÎ'dâS3u>&ñe»yI®U¦'º\|—wÂ¶X°$ö—H¬m÷~erÛ¾¥E:íø`GÆ£ä´MóK8RyµP™÷r,ó¢ÅéÉŒ¨5m›bA,7µi¤‡P‰­b¡’ËŒÉò”¬n7ÔŸQ®aWÍüfÿ«d³°W‡wF×CåöªşàÿRKI¶9wÌ}ÆÓ£€¾ŠéÜıâğW*Ä/ábiA±ÓE] 0‘œÔ†áŒ¢ÊZê<Ô~SĞš"öøÎèB47_óYU+À%É+³­xöP=w Kn. c{ãß‹Å~1›´öXDúNR.0ZâËa“U™Ö–šûä»{XAÉyq2z“j§çş3ºÙ`ÕØ€Aäåz1›hÌ¯•t¾Ì³·€ãùëÊ+’7jÚ‚:.XøCñTYïÌ(u­7~.8'–ë,½ÒÕ»Ak¹É‡Csd Ÿ‡º)H•"ˆû X#ô¨î2àF9†>şÚ¾°&æäÒúç×‚Ü@¾w°$¨VP)Æ°=ä«PÿãW'— tç¨\±»ù5ZH*JÒTÑ½]ïè€ª»\o&\{ Ìä›3µ‚7¨²ZíÑ“õ¥38b÷Ö‘c¹ÀST/«ƒo’—‰H|K0ş"0àÚeôë{üäg7ˆÖÑqôÑ?Ñe¡Wì
+ógì"‚ ­U‰E° n§šÈáfjÕ‘#á>ŞÔMº§¸ M˜Şg>.ÄÒKíC/n¥Fº²„ÚL7/a>=‹2_û[ØÊ‡) ÂHíĞ‰§A¢øP­ ûŸ$BåõqÉ³•)"ÿ{x¹àßî|îÌ!
+`V}y,K:*)_y^ÄĞ3DN©.d°ù_†It½pÄèÛ{Yt%À½ù ]œ…ÕúzÑµ5¸{=Ö¨Pğ–È¶«Ä«Ò.åQÂNòÃLŞ“Àİ˜áÓî!71Söâ4an6G(ãr}©<S•Ÿ¸SÃ>ÕùwÅİfY(±wç©¨:§¢÷EÆaë‘Ù,y*¢ûOŒÄK“ÆGëº(Î_´·j£…»U`¦‡p€Âêe¬ÁD±×ŒDãÄî;TœÓMı˜p`ÔÚ^ÿV©[r°»¦"ãSµ|õ#Œ¡4 ®b%EÁ=t'	›à[œJ¤í³€†‚$%Ôß$“èÔén³9XÈ{ù_/46ÌÇ'aÕ­VG•Î¶ŠO´áT‹H•ÿâ¨ê)KY¸»r¾
+y99•ïšbeé-½ïÃê_ä‰Hd•*5eúœµËMÂYúãÊÅÏJU!¶ªÊ"úÑÖÕR
+ñ½L)ízè™Iñì<û”ş‘\GçÈ„”Ñh;€’­9‡{Ó³r†Âı`o<jÀ[!27yp’‹cœÁ:ª 2¯˜yìy<ª³¤¾ëV)&»sÊÍÄüš¬
+¶Ê|OTÔ7¾I%¶nnW€B*SY¶ ÓÒ×3Öj·ÕjRÄn§6N}©]*×­9ñé‰¤‡-Å9¾ó›AØº­×³šv²‘9&8ˆk®ÕÚúuo”°DÑö„Õå3Û©Îô³j£D­¢¼Ö-r•‘ËßÈtC)#˜¹kÊpá(ìpîw‚\ğ|±¾!uÕÊ÷ÇÛŠ\l+'”Å2T'eÙ/~ıÆAõ´ğ¹è§ÜÁÜ--M—°d$€øÙy%lc—G,\¢–±ÒNIÇ÷Lğ­ä_õ9²´¡1®É¶=ø>)—îàÌhUpJ_¤úÿÕè¨?ÎkÁQîR˜¿IºµûÆÚ·ĞH{N_¾Î-ÚÒâ[eZ€§‡©…LË/"oÊ§³™w‹½·ÛRlº© p½ŠÙ¶½B1e1Áå4z­&¨8÷¦˜`ÕÂ±ºÏ|2;ÆëÈ—¸¿ ÛÇ
+Úùj¥²0x¨*3?5 B°×•Ówòß
+:nVÁ<¾B\Æù@4!Âp&ã, 9™ƒbây éğ’m³÷ıóÀ3ÿ!B¦ÛgÒ$x.¢2jYJHsL›í¡r«ªzä5Ëœ#â±”ØNœËI`K¥ÆL?r Qá*zo/;à÷˜U³cwNÅÛã€Ödr|ë¿
+Ğ%¸}ä—ŒÇŒ)ÌÈxœKùìÁMîño4ñqLoŞ¢5 ¬Æ§x ,º¸9äàÄŠ}ËdÚ/aÇäÁÒ…³Sg¤rğíkÃşÔBó–üŞîâ„	âµ&ÅEæÇûıÀF¬db¸Ä6{{«[f¥jIŒYË“hQñ  ¡é`*:]6&Ñ§3¸ÔQPß²ö[R‡æ®wÛUÙ £¨Y-î‹åÄ²Ğ\3÷)­
+B‡dÙ>öâG¶bıÀ)kÅXõ·Ò
+9Îµ«uøè¶ùUä8°yM@ ¬- =°Òã‘u«" ˆ„^zÛògÁİ}ÑÌb‡ç–P¥
+	‰Ğ¶PxÅ©_; Ç5'PtéVÙDD…É¥KF…DI¡"î~GŠ_5¦fŒuíè=@yäZ#8c[ğmËê§§–N5¥H_„®â$Æ>ASõ†ˆÌ2•$ø Y~¿üg¼¬ ÆåkNBZî+VC[2€™KÜ™ÈîM‚Ê_¿‘ykïMï*d×Ÿóy÷ñ	î·ŞÇ(…e_ü6ÿƒ$N¬/ñìúÁL"3^¾‚øÙîÃcXú÷—=wÕŸ1NÖ"¬<ùĞ—7ÕpÙ‹ë\ÆïTßhÒ\`-f<-ŞÏ“wş6V+b/H§×©Ô‡@èŒ‘•¬2wÚ†şêèŠº»E˜imNøQêx{/¦$•³}öx«¼P×æ½0.‘•‹Ö…Í3±“g%€/dI'x“ï<š¦Ç”BP€UU¹fÑ0}ª½¨òã´òßÏ ¶’@ÿ±¢û™HRYËyò3x¾Èİñp˜Z •¹<VÅÜã„|3€ƒ¶¢_BğÑCPs-jƒz!±‘N>Ø~_„=™&l?¢ˆo\ÜÊzögß@)B•rÓÛË³dŞ¨ã^ó ÀÊlÆh¿Kø· a7IsÎ 5½HZÆøÛnŒ1^,+õ°5wVÑ9t<øLÀ¸çI
+Y¿á˜¡é°7k,¤Jæc6Íc~‘mGÿzd(./´ˆ^ïPÂİ¹HòĞ›ş_»-¦U_w¯ª¼*šÇæÌŒ’Ú± °´b¯‚k–¯JêiÔx(Ò<—¦Ÿ’£G‹r¬¡'Å¿)èí	"Œ¹ù¼·FlÃİé­bd=¾-¢ò²‚Á0*@‹“*r³2fÂmì€îûWšÉ6WØ¦-Š­—‡ï¹:F+'ˆa«“Š?=‘ôøûı<8EŞ·qú]`ûLH—~`–6XÜÀæ½ù¸#7]ô_¯ÓıÇ	“nˆä*Ú²A§G"
+´q3|1–°÷UÔÅÒ’$@P¼>Ğ§$ÄØCÍ²9	Œ×Bˆ§öu<ˆyÈ˜ûñ 
+J^ğ…¡’tmÂÓÁ&öŒ‰ªô÷vPš!VF¾Å„åNHLPÌkÃbFw…g†Gû^}­!©Åm¹ ş®0¯\ø˜ºi‹^İ›mÂ›Ë–ĞÃıN®`JÕ­vŠ6Hez±/7*0Ëå¥„Kº¹9ÆTâDRB J§¡PY/K¶şà|ıB³ì:Ëµ¦÷e{ü÷\Ğúê.ú)Î£íNiw)qÄlßnü¿èqU“Lb¦R	}P‘ÌöÂË¥¬²*×ËOÛÍ)iİe¥£rÌÿâ9œÖsƒË@Î»™¹ü”&Âo¸w›­¤Ğ¸ä½0(úÎ³xÑ;«˜t·K˜Œ_Z–ÔÍ~ÿÈ[rï›^wçË™eŸÊ¥ØD;½qL€Z­è’ÛuÉAÂ¹ˆŠ†¸ªCqìfŸy8™'E€"`8øÓÀCÎšC¡,wE˜pÅUtéu‡ë×à[ã Ã¯Óƒ/;Ş²; n‘u“¢Œ…ŸYDùÿ„ñ¨Ç`¯?"ŸTÛÒ¤éå“èåÌË*ûÈ=˜/I<­Åq|†¸^Şıı•nD›êÀ!óó$ër_¯d€,£ÇN ‘wrMX²¶¿êÓƒ‚İw«t~£ğ™pÏ-l</)•Ã*>Ÿc|,×In''u‚¢É"º‡É. »5˜+–ùßš‚À=…J è'uxSdîTaf}Ÿ§z’õØÍÄsÔ$2’ş cƒüöL%ÓşÈÓ÷ó3±:Ğ¸'í%²FŞË+ƒSxŒ•@Uè(„Ûìi‚¨ã¶²d+ÿo±gqcÄ*:òGÒÄÔ3”€s³c?SÅÕnˆêv
+ü	€Ø½~§‚ÍZÛöØ¡Qf¦!¸U¿˜í90ã¸ûæÌKJ»­Ö€:î¾ÜÔ±Rß¼[¿¦<§ÚÙl&æ&%À°[²º”F|[•Ñ^ÒyƒiYÕ.%§\EãÄJè«Q$épJüz€ÆºVn÷2|»@ğ/–mº¨'BNDA87l~TğŠİn¹­Ó×Øª©Ğ…uœüšùÛ@¤ƒ%^ß£v¦î£!ªq°Í ¶„}+ÒSr·\Y»–ÓÛ`¹g@Y5²PØø(qB»ëJ¿üp$ÅQ¦å¦­òË¬şßÊ¬òÉÕdŞ}ãi#ºgßŞÏ­úä
+±íLf#‡EVv¸(ş0'šˆÇé={:Êüß†@Ùj;Ã¨cÀ%®yŒlk+^Š!MwjÃ ‚ùªŒú.Üåu¹VšŠxtÆı‘]ı#®Z°EÊq½A¬šH„·“T|~ñ2ÏfüåL ÷6c‰@¿?A
+^É¶Om† çK–“«VÕÄ¶¦Ô”õé‚æˆß›;Pşúº{Á÷_Ù‘€:ílü»Øş%?r¶®Ê8ÅDó®9Å"¨G2+_JX÷Ët‹Ò²_’²ğ´´]=Å¥”‡5ƒ	)•¹ÚÎÇR5 üß`Ù$Ø÷xg7~Èı¤I@d”9ïĞ e(>#´çIªã<†{ìƒç}©å@Y è:5àqåVqàîûç{0Ôy[ÓZÚ#*'~(ÖÇ;dxJceÎv5p×ÄßOR[ÕüŒJª³T?hÆıjj‡›`×í­œNÒ©`nÊ`ÒÒYÆŠ…ƒQØÑÛæ|}l÷@e‡Q ”•Ò
+áûBÅ_úçáŞiÀš!çù'…)èCp2‡Šn•«Z,¾”CŒz½r¢7^¢…_VA½Gá˜}k·¿©æÔ j	Òq
+ÖŠó<è¡šätÛ~>…¥W#q¯zØºm6µ8-Qw™¢¦¤%ÕŸD#6¥FißÍâW­íàzYi‚Æt±y.ï³ÔÜ3óÕÄÃlÈ \‚]¶nU3Ú2µH+¤ÜÀUûÒV_L”\².5bÉ?	ø_İ6®.ã×q Yéƒ±³íFMŒsD¢\İÇ4 &.˜¦ãÔó"ú@
+”ËâŒ·Zìİ[w¨à*ôé¯‚üòy£ın§åMÎèóaŠ,D%ßAG…Ñ‰A@¡ãÀ^XªíÎ!¤©ÌåïtJŒ3ÂŞ·[»U$˜¢&Va²!áß3„„#j"³tìÑ‚¯ßätjÒ8IUäĞüˆ­ÀNÉpõÛ½«U¨ÿÿ³ò²®Ü/ôãPòei…(Lƒ ¯+WzİŸ‚•qz’b[z]2£ÍºH^;²>yÏÂ:'€ëA‰3ñr¹Vğ–è8
+RŞÀUtı4Vütkq$µŞÇN²!Öx”3<°ãò'R¨áôÕë³«¿ºJwÑå(°M~gÌƒÚ&mZÉË8—C£¹¶ÑaØß—ö³U7Èö[Ä×Éî²mŸ–ŠºÆ¸‰¦³ß_f†îÉĞKXUsë‰±Íì9Å¦ŞXÉWrHËœDÅíü¢uÚã€ÖD“cíÏ©m¦|¦¶„)]ÏøNÕ¸4b®¨§ÓyŞ|´&?ÆîqoÒö4œ 8¤1üèF#™Øo—C j?¢L-ÁÙ*ZòZFƒc
+ÆehŸZ[«¨zÊUQ>û]
+°ˆ±Î•7,?3!…Âİï6“]ª
+§Í²ÛVÃÄ©%ğÊ2‰Iùh+á¿ñÌ9ÌÇbÎÈ›÷óğ¼eŒ·iÀ>¨L.i|œÈvŠv=Á+C®ßï`ÙƒÜ…`J‘ÊñÓ@W‹ÅÃƒY‘\1è¾z±Æè©<2FDèáqøc	¬l>)–Wğö/õˆáWk.²º^6::¯N4ÇÓîŠïj¨o»–Ä–àâŸé|„u­SnohdHg‚4,…>3ÍNB¾çÆïºc§Ù*âÈîàÑÅé…=;
+fQ ·X´iu³k0©F-*`jdî¶"½®¬•MÜøJ®YmâfßôÑ‰×uÌÍËÜšª‘?'ï`êï&ú¯ß›¾©3úîxc‡,ÿFä²í­Vn[j”ãBûºUÀìLã=G8eSìöê‡‹¦|Ùcë©˜õêĞGßx8ô¹î¤µâü¬›ÍL–ûšUÌZy„Z< ô| {eÓĞÉN41OŠ.Õ{Ø°©ll[+Š*Qî¿ ³AçÓïŞçB+èÆb&OcÏ¬	HÂŞTñ'Ô*LÑ	í¹
+“”1Êü®¼•J>	åp^´Ìí£İN/= w_/sV5”mN )Õ³Ê‚ï;û_¡Úaõ™D—((,4±øæŠ0ÌOÈ!$57^ƒi0Ç•üzø~©1®42äH0`˜šï4ó¯ºÇ&Â)¶+ŞËHÜg(İAïz†aıSê.XêÛ%?ŞA½RÎë¹ir2(ŒT§Ó=
+ğÛü©İ5˜ÓÿX*êáøÀ[A‚"÷áBb~k@÷µ„,,Ú >eYŒuışOİeümÈ-¬/œà•)š·v¸G›æ–É	@wà÷h]¼®*ĞÖbÏMıŒİä»íòSà_BaÛ¹G€ôI·’Åï§Î¼ĞA“_ÉAnËOºrñÿ¬ö9`~½¡ F½$¦6¼rİÅOÌ-h=ŞÁíßÄ’¥Út:8™Éev<9üÏV½GÉFÿAY&Ïq“§lE• y„€-c|’dI\iõD4×6¤ˆ¯¦ÅJê^#ØòÒ»¢”:a˜@êR>zˆéÌÂä8¼mÛ  4s|3Õ*wr#ñDfGrª”8p_&'Ô¢˜ôŞÿ‘^÷ôd‰©?ô‰¹§«P£õ åÔÅ=¨…:LªR¸lÔ$ÆîvDe”"ròGUÛ÷gP è£¶—Tòà"?áúıZ¥u¥ ì59Bà@D3»wä„wèçøe/““–"¢NUa³p Œ3C£Î€	¢—–rj†ß/f½2²ÒÛ>íiµwÈ²ÚUû'4O$Ê½“HAÃ Ë”ì‚ J­İç¼òêIdÅï»ğ„„¿â“Ó‰eÁû­ €•ºÿEÁ=ƒ3SÇèÙüxäÑµc.vÉvA {Ş¢ŒgµÒá­³I•yñïÒTN/i’™ÊK¶O·ô›‰)¿W¼š<’:éÿXóşó2PÃ^Û—«ë=3·äáÙ› ?Œíe{É.lï²î6¸ã€gKOóCƒ£»TFº‹C< Ù×yªâŒ5|àTÇ×EÑ“øø	}¾¢3•`çb6ê:TÊ ½A^ó#¬6¢FÓÉÙĞ0×?OÕ^S«İ$Ïû¶`àgRbù=~U„Ñ0i—qX¦@Nÿ>'‘Ò°©Ø…déåövVR|gÊÛš²ñ%±Í:3)õ¥;ˆ)Lö˜Â[éé­AåU&àáw‡Qêf—!Ím^v_*­‚ÎZfäˆ?ñéœF‰¹ibŸÊ:‡-Ë»<q|Î¸gÄxÛj”îébÕ¯-Ë‰@¾Ü»\€kóyNÕ£†LüÜ]f—§ ÷pâ•‰PÄÇr[0n0}ÃÂ6c‡_\âµµõwœG7qæ8üDÎæ4˜}¤#Âv‡«éoXŠİM3ÔÌh`V“Ï6l·&”Nè9…°áª×"Óõ¥şa zÃë§éäR -(ö}ş(¯«!ï5"ó©BĞæ'‹špÙ‡¢İXÛÕ;Húyşpùƒ™‚
+6ôT*…`®çR`ÉÛÎ,Ş4GéV®~{“$9–‹º"{¾m:çŸá²ã¥&›Š…g×óJ&?@î9^å;¹GI´7hƒ6)Bµ™ğOİHŸk12{…L­sn˜ˆÆ€È <üä~è¿”âû	üQ@‹0”¥ŞJÅ9P37ù#›­j©º]1ùH¡ä¼ÜS9qèxËFAãdşÅE,^ğ¤×+ -X~½È×„lÙ6Íb€¬©Æ†ãÿsŠîcƒÆ^iNùÂ¬bmê¶€‰İJZKWk>Iš<‚¶"‘ÂXğ˜ü@o1Èõ£(¾5ó6Ù¼á”¸Ö—¥Ãy«›FLhíÒ®ZAìDM}úí'2¼Jh7öXfNáT‡—ïïFÙ@µnË§È]Ñq¤(Ké]û\ÊÉ‹Si
+L#óğws–Á¹´öÙISÇ…Í„O^”.ËĞ‡ŠK¾ª™Á;×Ü$7„ØT]1œ“»±c[,–ºùÚUÃŞİU!t]&EÎu¬)øºö…è³x‡Y]üì{Ğ?­I¿,–/î$Ÿ3Éüz$\wÙ{dÊ/èÉ¶ÁT¤
+>Ë¿zg*;ÚÏßÜ¥­Šÿ2"½°a·Á™â*Õ9v‡:‚r¹Ÿ`@²SÍÎå	L'È´nVÿ´‹-ëä(ß-E‡Úg¯¤ükügé¼'@=1ïJYÙ$K¸Ü¿GÌ€¦SLspÙx'¾>ú•	.‹ª'Î‹¿„İ‰4S«"·¹óµãG‘o{æ¸È>­ª¦V×ºjahõJÍşÀù~;KHg‚eî€Ûâ5£hœƒûEPxØÍïòâ$óÀ/U#î¾6…¿bkY¿Oê&ı.óI…¡¥COÀÓ'Ï–á2^HñEÓx†ˆæúÅZ©z|2İƒÙo¿rÁ9|÷²®v/ˆêe·\ÃÕéŒœíÚØh·áÂÀbˆru¡ÑZH/·f8}¢	*®¿,Çy5ø~
+o¬Ñ“œb2=4NÓ(*5ûªæĞLè³o3]F1œ±b€nÎ¥?Ñ¶}º‰=]d“D8ß©Rƒ/*  BOOT.C  -  8/17/04
+|=========================================================================
+|
+|  BOOT.C  - Boot Code for C8051F041 uC on Medstone Modules
+|
+|            NOTE: Include files and I/O pin assigments must be updated
+|                  to support the Bootloader's Application hardware.
+|
+|  This routine handles the BOOTUP and transfer to application code.
+|  It will:
+|     1)  If ROTSW is 9, then wakeup in BOOT menu.
+|     2)  Else if both BOOT checksum and application checksum
+|         are OK, then run APP.
+|     3)  Boot Menu supports these options:
+|          a) ('L' cmd) Unlock FLASH thus enabling options B through E below
+|          b) ('E' cmd) Erase application FLASH area
+|          c) (':' cmd) Load HEX file to application area
+|          d) ('C' cmd) Set APP CHECKSUM value
+|          e) ('B' cmd) Set BOOT checksum
+|          f) ('V' cmd) Display BOOT checksum and APP checksum values
+|          g) ('V' cmd) Verify BOOT checksum and APP checksum status
+|          h) ('G' cmd) Run App Code (FLASH is locked just before application starts)
+|     4)  App can also get back into BOOT menu by jumping to
+|         addr 0x00AB.
+|
+|  The application code must be setup to start at APP_BASE (0x1000).  This
+|  can be handled by:
+|     a)  Move interrupt vectors by adding Compiler option:  IV(0x1000)
+|     b)  Move reset jump vector in startup.A51
+|                         CSEG    AT      0x1000
+|         ?C_STARTUP:     LJMP    STARTUP1
+|     c)  For 68DMC applications,
+|           Added linker command line option:   CODE(0x1000-0xF9FF)
+|                 Set range to agree with start and end values.
+|                 NOTE: DMC's application code stores NV motor data at CODE:0xFA00-FBFF
+|         For 72MRAD applications,
+|           Added linker command line option:   CODE(0x1000-0xFBFF)
+|                 Set range to agree with start and end values.
+|
+|  To build HEX file, after building normal OMF file, from a command line prompt:
+|      C:\KEIL\C51\BIN\OH51  {app}.omf
+|  where {app}.omf is the name of the applications OMF file.   This will produce
+|  a file with the same base name {app}.HEX.
+|
+|  A checksum value can be appended to the HEX file using the LCHEX.EXE utility or
+|  it can be set using the 'C' command of this boot rom menu, after loading the
+|  HEX file.   Note that if this checksum is NEVER set, and remains 0xFFFF, then
+|  the BOOT rom will also allow this as valid and run the app.   This allows
+|  loading the application with the normal CYGNAL IDE and JTAG pod instead of
+|  hex loading.    Once the code is finalized, then the checksum should be
+|  set and documented.
+|
+|  BOOT Loader code uses hardware register bit flag TB80 (TCON0.4) for it's own
+|  use.   Application should either clear this flag to 0.   This precludes
+|  the use of 9-bit UART modes.
+|
+|
+|  Routines in this module:
+|   MAIN()  -  main loop
+|   ERASE_FLASH() - erase application area of FLASH
+|   HEX_LOAD() - load one HEX record into FLASH
+|   INIT() - system initialization
+|   TIMER0_ISR()  -  Timer 0 interrupt service routine
+|   DELAY() -  delay 10msec x N
+|   VERIFY_APP_CKSUM() -  compute checksum of application code bank
+|   SET_APP_CKSUM() -  compute and store APP checksum bytes
+|   CHK_APP()  -  check for erased FLASH
+|   RUN_APP() - launch application code
+|   SHOW_VERS()  - print program version string on debug port
+|   HEXBYTE() - return next HEX BYTE value from character stream
+|   HEXNIB() - return next HEX NIBBLE value from character stream
+|   VERIFY_BOOT_CKSUM() -  compute checksum of BOOT code bank
+|   SET_BOOT_CKSUM() -  compute and store BOOT checksum bytes
+|
+|
+|
+|  Tools:  Keil C51 compiler
+|
+|  Created:  1/11/04  S. Taylor
+|  Updated:  4/22/04  S. Taylor
+|  Updated:  8/16/04  S. Taylor
+|  Updated:  8/17/04  AGA
+|=========================================================================
+*/
+#include <regf040.h>	 // SFR declarations
+#include <ctype.h>       // isprint()
+#include <stdio.h>       // printf...
+#include "uart.h"        // Uart routines
+
+
+//-----------------------------------------------------------------------------
+// Update include file and I/O pins to match Bootloader's Application.
+//-----------------------------------------------------------------------------
+#define BOOT_C           // We are inside BOOT.C for 68DMC (AccuRay Dual Motor Ctrl)
+#include "dmb.h"         // global defines for Bootloader of AccuRay Dual Motor Ctrl
+						// AccuRay Dual Motor Ctrl has rotary switch at P3.[7-4]
+sbit   BLINK_LED   = P3^1;    /* BLINK_LED (0=on) */
+
+
+//-----------------------------------------------------------------------------
+// Global CONSTANTS
+//-----------------------------------------------------------------------------
+#define BOOT_BASE    0x0000            // Start of BOOT code area
+#define BOOT_END     0x0FFF            // End of BOOT code area
+
+#define APP_BASE     0x1000            // Start of Application code
+#define APP_END      0xF9FF            // End of Application code
+
+#define DMC_DAT_BASE 0xFA00            // Start of DMC-specific data of Motor Positions
+#define DMC_DAT_END  0xFBFF            // End of DMC-specific data of Motor Positions
+
+#define SYSCLK       24000000          // SYSCLK frequency in Hz
+#define BAUDRATE     19200             // Baud rate of UART in bps
+
+
+#define ALLOW_APPL_AUTO_RUN_W_0xFFFF_CKSUM    0
+
+
+/*** Function prototypes ***/
+void main (void);
+BYTE hex2char();
+void init(void);
+void delay(int dly);
+BYTE verify_app_cksum(void);
+BYTE chk_app(void);
+void run_app(void);
+void erase_flash(void);
+void show_vers(void);
+BYTE hexbyte(void);
+BYTE hexnib(void);
+void hex_load(void);
+void set_app_cksum(void);
+void flash_write(WORD addr, BYTE val);
+BYTE verify_boot_cksum(void);
+void set_boot_cksum(void);
+BYTE flash_unlocked(void);
+
+/*** Global Variables ***/
+bit  task_flg;
+bit  boot_cksum_ok;
+bit  app_cksum_ok;
+bit  autorun;
+BYTE  timer;    /* 10msec tick timer  */
+WORD  lock_key;    /* lock key, must be AA55 to execute flash operations */
+
+/*
+|----------------------------------------------------
+|   MAIN() - main loop task
+|----------------------------------------------------
+*/
+void main (void)
+{
+    BYTE sec_scaler;
+    BYTE rotsw;
+    bit app_found;     // 1=APP code area non-blank
+    char c;
+    BYTE led_cnt;
+
+    lock_key = 0;      // Lockout flash operations
+
+    /* TB80 is when we re-enter BOOT rom from application
+     | and restricts us from AUTORUN mode.
+     */
+    if(TB80)
+       autorun = 0;
+    else
+       autorun = 1;
+
+    init();                             // Init
+    show_vers();
+
+    /* turn ON LED for 1/2 second */
+    BLINK_LED = 0;   /* ON */
+    delay(50);         /* delay 500msec */
+    BLINK_LED = 1;   /* OFF */
+
+    /* Check BOOT checksum */
+    boot_cksum_ok = verify_boot_cksum();
+
+    /* look for APP at APP_BASE */
+    if(chk_app()){
+        printf("\nApp found @%04Xh", APP_BASE);
+        app_found = 1;
+        app_cksum_ok = verify_app_cksum();
+    }
+    else{
+        printf("\nNo App @%04Xh", APP_BASE);
+        app_found = 0;
+        app_cksum_ok = 0;
+    }
+
+    rotsw = (~P3 >> 4) & 0x0F;
+    printf("\nRotsw: %bd", rotsw);
+
+
+    /* Automatically Launch APP if everything is OK to go */
+    if( (rotsw != 9)
+       && app_found
+       && boot_cksum_ok
+       && app_cksum_ok
+       && autorun){
+        run_app();
+    }
+    printf("\n?-for menu\n");
+
+    /* Otherwise run BOOT menu */
+    while (1){
+
+        if(task_flg){   /* every 10msec */
+            task_flg = 0;
+            sec_scaler++;
+            if(sec_scaler >= led_cnt){
+                sec_scaler = 0;
+                if(BLINK_LED){
+                    BLINK_LED = 0;   /* ON */
+                    led_cnt = 5;     /* stay ON for 50msec */
+                }
+                else{
+                    BLINK_LED = 1;  /* OFF */
+                    if(boot_cksum_ok && app_cksum_ok)
+                        led_cnt = 95;   /* stay off for 950msec (slow blink) */
+                    else
+                        led_cnt = 20;   /* fast blink (200msec off) */
+                }
+            }
+        }
+
+        c = if_getkey();  /* get character (if available) */
+        if(c){
+            switch(toupper(c)){
+                case '?':  /* menu */
+                    show_vers();
+                    printf("\n E - Erase app FLASH");
+                    printf("\n B - set BOOT checksum bytes");
+                    printf("\n C - set APP CHECKSUM bytes");
+                    printf("\n G - Go to APP");
+                    printf("\n L - Lock/Unlock Flash Commands");
+                    printf("\n V - Verify BOOT and APP checksums");
+                    printf("\n : - Load app HEX record (send HEX file to load)");
+                    putchar('\n');
+                    break;
+
+                case 'B':
+                    if(flash_unlocked()){
+                        printf("\nOK to Write BOOT checksum (Y/N): ");
+                        c = getchar();
+                        if(c == 'Y' || c == 'y')
+                            set_boot_cksum();
+                        putchar('\n');
+                    }
+                    break;
+
+                case 'C':
+                    if(flash_unlocked()){
+                        printf("\nOK to Write APP checksum (Y/N): ");
+                        c = getchar();
+                        if(c == 'Y' || c == 'y')
+                            set_app_cksum();
+                        putchar('\n');
+                    }
+                    break;
+
+                case 'E':  /* erase FLASH */
+                    if(flash_unlocked()){
+                        printf("\nOK to erase application in FLASH? (Y/N): ");
+                        c = getchar();
+                        if(c == 'Y' || c == 'y'){
+                            printf("\nErasing Flash...");
+                            while(tx_busy){};  /* wait for message to send. */
+                            erase_flash();
+                            printf(" done.");
+                        }
+                        putchar('\n');
+                    }
+                    break;
+
+                case 'L':
+                    printf("\nFlash Commands: ");
+                    if(lock_key == 0xAA55){
+                        lock_key = 0;   /* lock */
+                        printf("Locked\n");
+                    }
+                    else{
+                        lock_key = 0xAA55;
+                        printf("Unlocked\n");
+                    }
+                    break;
+
+                case 'G':
+                    printf("\nLaunching App @%04X...", APP_BASE);
+                    while(tx_busy){};  /* wait for message to send. */
+                    lock_key = 0;   /* lock */
+                    run_app();
+                    break;
+
+                case 'V':  /* verify Checksums */
+                    boot_cksum_ok = verify_boot_cksum();
+                    printf("\nAPP");
+                    app_cksum_ok = verify_app_cksum();
+                    putchar('\n');
+                    break;
+
+                case ':':  /* load HEX record */
+                    if(flash_unlocked()){
+                        hex_load();
+                    }
+                    break;
+
+                case '\n':  /* ignore LineFeeds */
+                    break;
+
+                default:
+                    putchar('\n');
+                    break;
+            }
+       }
+
+   } // end while
+
+} // end main
+
+
+
+
+/*
+|----------------------------------------------------
+|   ERASE_FLASH() - erase application area of FLASH
+|----------------------------------------------------
+*/
+void erase_flash(void)
+{
+   char xdata* data xdp;             // pointer to xdata space located
+                                    // in data space
+
+   EA = 0;                          // disable interrupts
+
+   if(lock_key == 0xAA55){
+       FLSCL  = 0x81;                   // enable FLASH write/erase
+       PSCTL  = 0x03;                   // MOVX erases FLASH
+
+       xdp = APP_BASE;
+       while(xdp < APP_END){
+           *xdp = 0;
+           xdp += 0x200;   /* next 512 byte page */
+       }
+
+       PSCTL = 0x00;                    // MOVX writes target XRAM
+       FLSCL &= ~0x01;                  // disable FLASH write/erase
+   }
+   EA =  1;                         // restore interrupt state
+
+}
+
+
+/*
+|----------------------------------------------------
+|   HEX_LOAD() - load one HEX record into FLASH
+|
+|  This routine will load the next HEX data record
+|  from the serial data stream into FLASH memory.
+|  It is assumed that the starting record character
+|  ':' has already be decoded, so the next character
+|  in the stream should be the first byte of the
+|  record length.
+|
+|----------------------------------------------------
+*/
+void hex_load(void)
+{
+
+    BYTE code* data cp;                    // pointer used for reading FLASH
+    BYTE len;                              // holds the HEX record length field
+    BYTE record_type;                      // holds the HEX record type field
+    WORD offset;                           // holds the HEX record offset field
+                                           // this is the starting address of
+                                           // the code image contained in the
+                                           // record
+    WORD addr;
+    BYTE checksum;                         // holds the HEX record checksum field
+    BYTE flash_checksum;                   // holds the checksum calculated after
+                                           // the FLASH has been programmed
+    BYTE i;                                // temporary int
+
+
+
+    // get the record length
+    len = hexbyte();
+    flash_checksum = len;               // start checksum
+
+    // get the starting address (offset field in HEX record)
+    offset = hexbyte();
+    flash_checksum += offset;
+    offset <<= 8;
+
+    i = hexbyte();
+    flash_checksum += i;
+    offset |= i;
+
+    // get the record type
+    record_type = hexbyte();
+    flash_checksum += record_type;
+    if(record_type == 0x01){   /* End of File record */
+        printf("\nDone");
+        goto hex_done;
+    }
+
+    else if(record_type != 0){
+        printf("\n*** Bad Record Type: %02bX", record_type);
+        goto hex_done;
+    }
+
+    else if(offset + len > APP_END+1){
+        printf("\n*** Addr Range error: %04bX", offset+len);
+        goto hex_done;
+    }
+
+
+    // write the record into FLASH
+    addr = offset;         // initialize the write pointer
+    for( i = 0; i < len; i++){
+        flash_write(addr++, hexbyte());
+    }
+
+    // verify the checksum
+    cp = (BYTE code*) offset;           // initialize the read pointer
+    checksum = hexbyte();               // get the HEX record checksum field
+
+    // add the data field stored in FLASH to the checksum
+    for(i = 0; i < len; i++){
+        flash_checksum += *cp++;
+    }
+
+    // verify the checksum (the flash_checksum should equal zero)
+    flash_checksum += checksum;
+    if(flash_checksum != 0){
+       printf("\n*** Bad Checksum @%04X", offset);
+    }
+
+    else{  /* show ADDR */
+       printf("\r%04X", offset);
+    }
+
+hex_done:
+    /* wait for end of line */
+    while(_getkey() != '\r'){};
+
+}
+
+
+
+/*
+|------------------------------------------------------------
+|   INIT() - system initialization
+|
+|   This routine is called once immediately after wakeup to
+|   initialize the processor and all required routines.
+|
+|   In general we want to do the minimum initialization here
+|   that is needed to get up and running.  The application
+|   code will handle the remaining init.
+|------------------------------------------------------------
+*/
+void init(void){
+    int n;
+
+    // disable watchdog timer
+    WDTCN = 0xDE;
+    WDTCN = 0xAD;
+
+    // Disable *all* interrupts
+    IE = 0x00;          /* EA = 0 */
+    EIE1 = 0;
+    EIE2 = 0;
+
+    SFRPAGE = LEGACY_PAGE;  /* Default SFR page (0) */
+    RSTSRC = 0x02;    // Make sure VDDMON reset is enabled
+
+    SFRPAGE = CONFIG_PAGE;        //Port SFR's on Configuration page (0F)
+
+    XBR0    = 0x04;               // Enable UART0
+    XBR1    = 0x00;
+    XBR2    = 0x40;               // Enable crossbar and weak pull-ups
+    P0MDOUT |= 0x01;              // enable TX0 as a push-pull output
+
+    //  Configure and switch to Crystal Oscillator
+    SFRPAGE = CONFIG_PAGE;          // switch to config page to config oscillator
+    OSCXCN = 0x67;                  // start external oscillator; 24.0 MHz Crystal
+    for (n=0; n<255; n++);          // delay about 1ms
+    while ((OSCXCN & 0x80) == 0);   // wait for OSC to stabilize
+    CLKSEL |= 0x01;                 // switch to external oscillator
+
+    /* Setup Time Based Interrupt
+     |    10msec
+     |    Timer 0 in 16-bit mode 1
+     |    clk=sysclk/4
+     |    reload = 65536-[(24000000/4)*10e-3] = 65536-60000=5536
+     */
+    SFRPAGE = TIMER01_PAGE;   /* 0 */
+    CKCON = 0x11; // Timer1.clk=sysclk, timer0.clk=sysclk/4
+    TMOD = 0x21;  // Timer1=8-bit autoreload (mode2)
+                  // Timer0=16-bit timer (mode1)
+    TL0 = TH0 = 0xFF;  // immediate reload
+    TR0 = 1;      // start timer 0
+    ET0 = 1;      // Enable Timer 0 Interrupt
+
+    init_uart();     /* setup UART for 19200 baud debug terminal */
+    TB80 = 1;        /* UART0 & TIMER0 IRQ's sent to BOOT ISR's */
+    EA = 1;          /* from now on, interrupts enabled */
+
+
+    SFRPAGE = LEGACY_PAGE;  /* Default SFR page (0) */
+
+}
+
+/*
+|-------------------------------------------------------------------------
+|  TIMER0_ISR()  -  Timer 0 interrupt service routine
+|
+|  This routine is called every 10msec as a result of Timer0 overflow.
+|-------------------------------------------------------------------------
+*/
+void Timer0_ISR (void) interrupt 1
+{
+    TR0 = 0;    /* stop timer 0 */
+    TH0 = HIGHBYTE(5536);  /* 10msec */
+    TL0 = LOWBYTE(5536);
+    TR0 = 1;   /* start timer 0 */
+
+    timer++;   /* global tick timer */
+    task_flg = 1;  /* time to execute next "task" in main loop */
+}
+
+/*
+|---------------------------------------
+|   DELAY() -  delay 10msec x N
+|---------------------------------------
+*/
+void delay(int dly)
+{
+    int stime;
+
+    stime = timer;
+    while(timer - stime < dly){ };
+}
+
+/*
+|-------------------------------------------------------------------
+|   VERIFY_APP_CKSUM() -  compute checksum of application code bank
+|
+|   Checksum is summation of all bytes from APP_BASE to APP_END,
+|   not including the checksum bytes at APP_END-1, APP_END.
+|
+|-------------------------------------------------------------------
+*/
+BYTE verify_app_cksum(void)
+{
+    BYTE code* cp;              // pointer used for reading FLASH
+    WORD cksum;
+    BYTE  ck_l;
+    BYTE  ck_h;
+
+    cp = APP_BASE;
+    cksum = 0;
+    while(cp < APP_END-1){
+        cksum += *cp;
+        cp++;
+    }
+    ck_l = *cp++;
+    ck_h = *cp;
+
+    printf(" Cksum: %04Xh  ", cksum);
+
+    if( ((cksum & 0xFF)==ck_l) && ((cksum >> 8) == ck_h)) { /* checksum matches */
+        printf("OK");
+        return(1);
+    }
+#if ALLOW_APPL_AUTO_RUN_W_0xFFFF_CKSUM
+    else if((ck_l == 0xFF)&&(ck_h == 0xFF)){   /* or set to default 0xFFFF */
+        printf("-Bypassed (0xFFFF)");
+        return(1);
+    }
+#endif
+    else{
+        printf("BAD should be: %02bX%02bXh", ck_h, ck_l);
+        return(0);
+    }
+}
+
+/*
+|-------------------------------------------------------------------
+|   SET_APP_CKSUM() -  compute and store APP checksum bytes
+|
+|   This routine will compute and write the checksum bytes
+|   to the last two locations of APP code space.  It assumes
+|   that these bytes have not already been written.
+|-------------------------------------------------------------------
+*/
+void set_app_cksum(void)
+{
+    BYTE code* cp;              // pointer used for reading FLASH
+    WORD cksum;
+
+    cp = APP_BASE;
+    cksum = 0;
+    while(cp < APP_END-1){
+        cksum += *cp;
+        cp++;
+    }
+
+    // write 2 checksum bytes
+    flash_write(APP_END-1, cksum & 0xFF);
+    flash_write(APP_END, cksum>>8);
+
+    printf("\nStored APP cksum: %04Xh", cksum);
+
+}
+
+
+
+/*
+|-------------------------------------------------------------------
+|   CHK_APP()  -  check for erased FLASH
+|-------------------------------------------------------------------
+*/
+BYTE chk_app(void)
+{
+    BYTE code* cp;              // pointer used for reading FLASH
+
+    cp = APP_BASE;
+    if( (*cp++ != 0xFF) || (*cp++ != 0xFF) || (*cp != 0xFF) )
+        return(1);  /* code found */
+    else
+        return(0);  /* No code found */
+}
+
+
+/*
+|-------------------------------------------------------------------
+|   RUN_APP() - launch application code
+|-------------------------------------------------------------------
+*/
+void run_app(void)
+{
+    void (*app)();                // function pointer declaration
+
+
+    printf("\nLaunching App @%04X...", APP_BASE);
+    while(tx_busy){};  /* wait for message to send. */
+    IE = 0x00;         /* EA = 0, UART0=off, TIMER0=off */
+    TB80 = 0;          /* IRQ's redirected to APP */
+    app = APP_BASE;    /* Where to jump..  */
+    app();             /* see ya!!! */
+}
+
+
+/*
+|-------------------------------------------------------------------------
+|   SHOW_VERS()  - print program version string on debug port
+|--------------------------------------------------------------------------
+*/
+void show_vers(void)
+{
+    /* Show version string in format of
+     |   "Version Name, 1.23 3/15/02 - Mar 15 08:19:50 2002"
+     |   where Version Name and version #'s are defined
+     |   in project.h file.
+     */
+    printf("\n\n%s, %bd.%02bd - %bd/%02bd/%02bd",
+        Version_Name,
+        Version_Major,
+        Version_Minor,
+        Version_Month,
+        Version_Day,
+        Version_Year);
+    printf(" (%s %s)",
+        __TIME__,
+        __DATE__);
+}
+
+/*
+|-------------------------------------------------------------------
+|   HEXBYTE() - return next HEX BYTE value from character stream
+|-------------------------------------------------------------------
+*/
+BYTE hexbyte(void)
+{
+    BYTE val;
+
+    val = (hexnib() << 4) + hexnib();
+    return(val);
+}
+
+/*
+|-------------------------------------------------------------------
+|   HEXNIB() - return next HEX NIBBLE value from character stream
+|-------------------------------------------------------------------
+*/
+BYTE hexnib(void)
+{
+    BYTE val;
+
+    val = _getkey();
+    val = val - '0';
+    if(val > 9)
+       val -= 7;
+    return(val);
+}
+
+
+/*
+|-------------------------------------------------------------------
+|   FLASH_WRITE()  - write BYTE to FLASH memory
+|-------------------------------------------------------------------
+*/
+void flash_write(WORD addr, BYTE val)
+{
+    BYTE xdata* data xdp;                  // pointer used for writing FLASH
+
+    /* ignore any writes outside APP area */
+    if((addr < APP_BASE) || (addr > APP_END))
+        return;
+    xdp = (BYTE xdata*) addr;         // initialize the write pointer
+
+    EA = 0;                             // disable interrupts (precautionary)
+
+    if(lock_key == 0xAA55){
+
+        FLSCL  = 0x81;                      // enable FLASH write/erase
+        PSCTL  = 0x01;                      // MOVX writes FLASH
+
+        // write the record into FLASH
+        *xdp = val;
+
+        PSCTL = 0x00;                       // MOVX writes target XRAM
+        FLSCL = 0x80;                       // disable FLASH write/erase
+    }
+    EA = 1;                             // restore interrupts to previous state
+}
+
+
+/*
+|-------------------------------------------------------------------
+|   VERIFY_BOOT_CKSUM() -  compute checksum of BOOT code bank
+|
+|   Checksum is summation of all bytes from APP_BASE to APP_END,
+|   not including the checksum bytes at APP_END-1, APP_END.
+|
+|-------------------------------------------------------------------
+*/
+BYTE verify_boot_cksum(void)
+{
+    BYTE code* cp;              // pointer used for reading FLASH
+    WORD cksum;
+    BYTE  ck_l;
+    BYTE  ck_h;
+
+    cp = BOOT_BASE;
+    cksum = 0;
+    while(cp < BOOT_END-1){
+        cksum += *cp;
+        cp++;
+    }
+    ck_l = *cp++;
+    ck_h = *cp;
+
+    printf("\nBoot Cksum: %04Xh  ", cksum);
+
+    if( ((cksum & 0xFF)==ck_l) && ((cksum >> 8) == ck_h)) { /* checksum matches */
+        printf("OK");
+        return(1);
+    }
+    else{
+        printf("BAD should be: %02bX%02bXh", ck_h, ck_l);
+        return(0);
+    }
+}
+
+
+/*
+|-------------------------------------------------------------------
+|   SET_BOOT_CKSUM() -  compute and store BOOT checksum bytes
+|
+|   This routine will compute and write the checksum bytes
+|   to the last two locations of BOOT code space.  It assumes
+|   that these bytes have not already been written.
+|-------------------------------------------------------------------
+*/
+void set_boot_cksum(void)
+{
+    BYTE code* cp;              // pointer used for reading FLASH
+    WORD cksum;
+    BYTE xdata* data xdp;                  // pointer used for writing FLASH
+
+    cp = BOOT_BASE;
+    cksum = 0;
+    while(cp < BOOT_END-1){
+        cksum += *cp;
+        cp++;
+    }
+
+    // write 2 checksum bytes
+    // (Note cannot use FLASH_WRITE() because its outside APP area )
+    EA = 0;                             // disable interrupts (precautionary)
+
+    if(lock_key == 0xAA55){
+
+
+        xdp = (BYTE xdata*) BOOT_END-1;         // initialize the write pointer
+        FLSCL  = 0x81;                      // enable FLASH write/erase
+        PSCTL  = 0x01;                      // MOVX writes FLASH
+        *xdp = cksum & 0xFF;
+        PSCTL = 0x00;                       // MOVX writes target XRAM
+        FLSCL = 0x80;                       // disable FLASH write/erase
+
+        xdp = (BYTE xdata*) BOOT_END;       // initialize the write pointer
+        FLSCL  = 0x81;                      // enable FLASH write/erase
+        PSCTL  = 0x01;                      // MOVX writes FLASH
+        *xdp = cksum >> 8;
+        PSCTL = 0x00;                       // MOVX writes target XRAM
+        FLSCL = 0x80;                       // disable FLASH write/erase
+    }
+    EA = 1;                             // restore interrupts to previous state
+
+    printf("\nStored BOOT cksum: %04Xh", cksum);
+
+}
+
+
+
+#if 0
+
+//----------------------------------------------------------------------------------------
+//
+//  Code to display CODE and XDATA memory areas from BOOT code.  NOT IMPLEMENTED.
+//
+//----------------------------------------------------------------------------------------
+
+/*
+ *  DISPLAY_CODE_SPACE
+ *  Reads and prints the bytes inside CODE space
+ *
+ *  Parameters:
+ *  Modifies:
+ *  Returns:
+ *  Exceptions:
+ */
+void display_CODE_space(void)
+{
+    xdata BYTE temp;
+    xdata WORD addr;
+
+    put_str("\n\r");
+    there_are_3_addr_digits = 0;
+    if (get_addr(&addr))
+        put_str("CODE_SPACE ADDRESS ERROR!!!\n\r");
+    else {
+        temp = *PSD_PAGE;
+        switch (temp & 0x07) {
+            case 0x00: mem_str = "P0-CODE---";  break;
+            case 0x01: mem_str = "P1-CODE---";  break;
+            case 0x02: mem_str = "P2-CODE---";  break;
+            case 0x03: mem_str = "P3-CODE---";  break;
+            case 0x04: mem_str = "P0-CODE-E-";  break;
+            case 0x05: mem_str = "P1-CODE-E-";  break;
+            case 0x06: mem_str = "P2-CODE-E-";  break;
+            case 0x07: mem_str = "P3-CODE-E-";  break;
+        }
+        code_ptr = 1; read_12byte_xdata = 0; read_mem(addr);
+    }
+}
+/*
+ *  DISPLAY_XDATA_SPACE
+ *  Reads and prints the data (or code) bytes inside External Ram
+ *
+ *  Parameters:
+ *  Modifies:
+ *  Returns:
+ *  Exceptions:
+ */
+void display_XDATA_space(void)
+{
+    BYTE temp;
+    unsigned int  addr;
+
+    put_str("\n\r");
+    there_are_3_addr_digits = 0;
+    if (get_addr(&addr))
+        put_str("XDATA_SPACE ADDRESS ERROR!!!\n\r");
+    else {
+        temp = *PSD_PAGE;
+        switch (temp & 0x07) {
+            case 0x00: mem_str = "P0-XDAT---";  break;
+            case 0x01: mem_str = "P1-XDAT---";  break;
+            case 0x02: mem_str = "P2-XDAT---";  break;
+            case 0x03: mem_str = "P3-XDAT---";  break;
+            case 0x04: mem_str = "P0-XDAT-E-";  break;
+            case 0x05: mem_str = "P1-XDAT-E-";  break;
+            case 0x06: mem_str = "P2-XDAT-E-";  break;
+            case 0x07: mem_str = "P3-XDAT-E-";  break;
+        }
+        code_ptr = 0; read_12byte_xdata = 0; read_mem(addr);
+    }
+}
+/*
+ *  GET_ADDR
+ *  Reads 4 chars from LINE_BUFFER to calculate the address.
+ *
+ *  Parameters: pointer to location that contains address result
+ *  Modifies:   address result is modified (to 0x0000) even if failure
+ *  Returns:    0 for Success, -1 for Failure
+ *  Exceptions:
+ */
+BYTE get_addr(unsigned int *address)
+{
+    BYTE temp_char;
+    unsigned int result;
+
+    *address = 0x0000;
+    temp_char = line_buffer[1];
+    if (ascii_to_nibble(&temp_char))
+        return((BYTE)-1);
+    else
+        result = (unsigned int) temp_char;
+    result = result << 12;
+    result &= 0xF000;
+    *address += result;
+
+    temp_char = line_buffer[2];
+    if (ascii_to_nibble(&temp_char))
+        return((BYTE)-1);
+    else
+        result = (unsigned int) temp_char;
+    result = result << 8;
+    result &= 0x0F00;
+    *address += result;
+
+    temp_char = line_buffer[3];
+    if (ascii_to_nibble(&temp_char))
+        return((BYTE)-1);
+    else
+        result = (unsigned int) temp_char;
+    result = result << 4;
+    result &= 0x00F0;
+    *address += result;
+
+    if (there_are_3_addr_digits)
+        return(0x00);
+
+    temp_char = line_buffer[4];
+    if (ascii_to_nibble(&temp_char))
+        return((BYTE)-1);
+    else
+        result = (unsigned int) temp_char;
+    result &= 0x000F;
+    *address += result;
+    return(0x00);
+}
+/*
+ *  READ_MEM
+ *
+ *  If (read_12byte_xdata)
+ *      Reads 16-byte block of CODE/XDATA memory into read_12byte_xdata_str[]
+ *  else
+ *      Reads one 256-byte block of CODE/XDATA memory and prints the data
+ *
+ *  Parameters: PTR_VALUE
+ *  Registers:  R5:R4     - MS byte and LS byte of PTR_VALUE
+ */
+void read_mem(WORD ptr_value)
+{
+    BYTE *ptr, i, j, temp;
+
+    /*
+     *  Saving PTR_VALUE into the 2nd DPTR
+     */
+    _opc(0x75);_opc(0x92);_opc(0x01);   /* MOV  DPSEL,#01h  */
+    _opc(0x8D);_opc(0x83);              /* MOV  DPH,R5      */
+    _opc(0x8C);_opc(0x82);              /* MOV  DPL,R4      */
+    _opc(0x75);_opc(0x92);_opc(0x00);   /* MOV  DPSEL,#00h  */
+
+    for (j=0x00; j<0x10; j++) {
+        if (read_12byte_xdata) {
+            /*put_str("  Serial Info String:     ");*/
+            j=0x10;
+        }
+        else {
+            put_str(mem_str);
+            temp = (BYTE) (ptr_value >> 8);
+            put_str(s_prt_hex(temp));
+            temp = (BYTE) ptr_value;
+            put_str(s_prt_hex(temp));
+            put_str(":  ");
+        }
+        for (i=0x00; i<0x08; i++) {
+            /*
+             *  if (code_ptr)   temp = *(BYTE code *)(ptr++);
+             *  else            temp = *(BYTE xdata *)(ptr++);
+             */
+            if (code_ptr) {
+                temp = 0x12;                        /* Dummy statement for DPTR to "temp" */
+                _opc(0x75);_opc(0x92);_opc(0x01);   /* MOV  DPSEL,#01h  */
+                _opc(0xE4);                         /* CLR  A           */
+                _opc(0x93);                         /* MOVC A,@A+DPTR   */
+                _opc(0xA3);                         /* INC  DPTR        */
+                _opc(0x75);_opc(0x92);_opc(0x00);   /* MOV  DPSEL,#00h  */
+                _opc(0xF0);                         /* MOVX @DPTR,A     */
+            }
+            else {
+                temp = 0x12;                        /* Dummy statement for DPTR to "temp" */
+                _opc(0x75);_opc(0x92);_opc(0x01);   /* MOV  DPSEL,#01h  */
+                _opc(0xE4);                         /* CLR  A           */
+                _opc(0xE0);                         /* MOVX A,@DPTR     */
+                _opc(0xA3);                         /* INC  DPTR        */
+                _opc(0x75);_opc(0x92);_opc(0x00);   /* MOV  DPSEL,#00h  */
+                _opc(0xF0);                         /* MOVX @DPTR,A     */
+            }
+            if (read_12byte_xdata)
+                read_12byte_xdata_str[i] = temp;
+            else {
+                put_str(s_prt_hex(temp));
+                put_char(' ');
+            }
+        }
+        if (!read_12byte_xdata)
+            put_str("-- ");
+        for (i=0x00; i<0x08; i++) {
+            /*
+             *  if (code_ptr)   temp = *(BYTE code *)(ptr++);
+             *  else            temp = *(BYTE xdata *)(ptr++);
+             */
+            if (code_ptr) {
+                temp = 0x12;                        /* Dummy statement for DPTR to "temp" */
+                _opc(0x75);_opc(0x92);_opc(0x01);   /* MOV  DPSEL,#01h  */
+                _opc(0xE4);                         /* CLR  A           */
+                _opc(0x93);                         /* MOVC A,@A+DPTR   */
+                _opc(0xA3);                         /* INC  DPTR        */
+                _opc(0x75);_opc(0x92);_opc(0x00);   /* MOV  DPSEL,#00h  */
+                _opc(0xF0);                         /* MOVX @DPTR,A     */
+            }
+            else {
+                temp = 0x12;                        /* Dummy statement for DPTR to "temp" */
+                _opc(0x75);_opc(0x92);_opc(0x01);   /* MOV  DPSEL,#01h  */
+                _opc(0xE4);                         /* CLR  A           */
+                _opc(0xE0);                         /* MOVX A,@DPTR     */
+                _opc(0xA3);                         /* INC  DPTR        */
+                _opc(0x75);_opc(0x92);_opc(0x00);   /* MOV  DPSEL,#00h  */
+                _opc(0xF0);                         /* MOVX @DPTR,A     */
+            }
+            if (read_12byte_xdata)
+                read_12byte_xdata_str[i+8] = temp;
+            else {
+                put_str(s_prt_hex(temp));
+                put_char(' ');
+            }
+        }
+        put_str("\n\r");
+        ptr_value += 0x0010;
+    }
+}
+#endif
+
+BYTE flash_unlocked(void)
+{
+
+    if(lock_key == 0xAA55){
+        return(1);
+    }
+    else{
+        printf("\nFLASH locked!\n");
+        return(0);
+    }
+}
+/* end BOOT.C */                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                
